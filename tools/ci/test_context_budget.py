@@ -106,6 +106,13 @@ class ContextBudget(unittest.TestCase):
         # late.md has paths: on line 14, outside the first 12, so it counts: 4 + 15 = 19.
         self.assertRegex(out, r"RULES_UNSCOPED\s+19\s+19")
 
+    def test_rules_unscoped_covers_the_current_agents_dir(self):
+        # .agents/rules/ is where unscoped rules live now; .claude/rules/ is the legacy home.
+        files = {BUDGET: "RULES_UNSCOPED\t6\n", ".agents/rules/a.md": lines(6)}
+        code, out = self.check(files)
+        self.assertEqual(code, 0, out)
+        self.assertRegex(out, r"RULES_UNSCOPED\s+6\s+6")
+
     def test_comments_and_blank_lines_are_skipped(self):
         code, out = self.check({BUDGET: "# a comment\tthat has a tab 1\n\nAGENTS.md\t5\n", "AGENTS.md": lines(3)})
         self.assertEqual(code, 0, out)

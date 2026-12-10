@@ -69,6 +69,12 @@ class DocsOnlyRule(unittest.TestCase):
         self.r.write("openspec/changes/c/.openspec.yaml", "schema: spec-driven\n")
         self.assertTrue(self.ok())
 
+    def test_agent_instruction_dirs_are_docs_only(self):
+        # .claude/ is the legacy agent home, .agents/ the current one; neither is read by a build.
+        self.r.write(".claude/rules/a.md", "new\n")
+        self.r.write(".agents/skills/x/SKILL.md", "new\n")
+        self.assertTrue(self.ok())
+
     def test_archive_deleting_openspec_deltas_is_docs_only(self):
         git(self.r.path, "mv", "openspec/changes/c", "openspec/changes/archive-c")
         self.assertTrue(self.ok())

@@ -8,7 +8,8 @@ Shipped from Frazzled-Productions/.github and run by context-budget.yml against 
   <path or spec><TAB><max lines>      # lines starting with # are comments
 
 where the spec is a path, GLOB:<pattern> (every matching file, summed) or RULES_UNSCOPED
-(.claude/rules/*.md without `paths:` in their first 12 lines, the rules every session loads). Lines
+(the rules every session loads: *.md under .claude/rules/ or .agents/rules/ without `paths:` in
+their first 12 lines). Lines
 are counted as `grep -c ''` counts them; a missing file counts 0.
 
   context_budget.py [--budget-file PATH] [--base REV]
@@ -31,7 +32,8 @@ REASON_MIN = 20
 ADVICE = """
 Context budget: FAILED - the instruction surface grew past its ceiling.
   Do not just raise the number: these files regrow because every single addition looks reasonable.
-  Remove something superseded, move it behind a paths:-scoped rule in .claude/rules/, or move the
+  Remove something superseded, move it behind a paths:-scoped rule in .claude/rules/ (or
+  .agents/rules/), or move the
   rationale to docs/ and leave a pointer. If the growth is genuinely warranted,
   raise the budget in the same PR, with a '# <old> -> <new> on <date>: <reason>' line directly
   above the entry."""
@@ -48,13 +50,14 @@ def count(path):
 
 
 def unscoped_rules():
-    for path in sorted(glob.glob(".claude/rules/*.md")):
-        if not os.path.isfile(path):
-            continue
-        with open(path, encoding="utf-8", errors="replace") as f:
-            head = [next(f, "") for _ in range(12)]
-        if not any(line.startswith("paths:") for line in head):
-            yield path
+    for root in (".claude/rules", ".agents/rules"):
+        for path in sorted(glob.glob(f"{root}/*.md")):
+            if not os.path.isfile(path):
+                continue
+            with open(path, encoding="utf-8", errors="replace") as f:
+                head = [next(f, "") for _ in range(12)]
+            if not any(line.startswith("paths:") for line in head):
+                yield path
 
 
 def count_for(spec):
@@ -87,7 +90,7 @@ def seed(budget_file):
     for path in ("AGENTS.md", "CLAUDE.md"):
         if os.path.isfile(path):
             lines.append(f"{path}\t{count(path)}")
-    if glob.glob(".claude/rules/*.md"):
+    if glob.glob(".claude/rules/*.md") or glob.glob(".agents/rules/*.md"):
         lines.append(f"RULES_UNSCOPED\t{count_for('RULES_UNSCOPED')}")
     return "\n".join(lines)
 

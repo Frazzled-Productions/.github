@@ -16,8 +16,8 @@ that is added or modified; a deletion is allowed only under openspec/ (archiving
 delta files). An empty change is never docs-only.
 
 Docs paths: anything under openspec/, and Markdown only in places no build reads: *.md at the repo
-root, docs/**/*.md and .claude/**/*.md. Markdown anywhere else (an app's source folders, its engine
-package, tools/, Config/) needs the full build.
+root, docs/**/*.md and the agent-instruction dirs (.claude/ and .agents/). Markdown anywhere else (an
+app's source folders, its engine package, tools/, Config/) needs the full build.
 Exit 2 when git fails, which CI treats as "run the full build".
 """
 import os
@@ -28,7 +28,9 @@ import subprocess
 import sys
 
 # \Z, not $: "$" would also match before a trailing newline in a path. re.S lets "." span one.
-DOCS_RE = re.compile(r"\Aopenspec/|\A[^/]+\.md\Z|\Adocs/.+\.md\Z|\A\.claude/.+\.md\Z", re.S)
+# .claude/ is the legacy agent home and .agents/ the current one; both are instruction files no
+# build reads, so a Markdown change under either is docs-only.
+DOCS_RE = re.compile(r"\Aopenspec/|\A[^/]+\.md\Z|\Adocs/.+\.md\Z|\A\.(?:claude|agents)/.+\.md\Z", re.S)
 OPENSPEC_RE = re.compile(r"\Aopenspec/")
 PLAIN = "100644"
 NONE = "000000"

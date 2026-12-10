@@ -22,7 +22,7 @@ app's own runner.
 **Shared scripts (`tools/ios/`, `tools/ci/`).** The iOS workflows run `tools/ios/` (`ci-sim.sh` reap
 and preboot, `retry-test-on-launch-failure.sh`, `with-build-lock.sh`, `lockfile_gate.py`,
 `lockfile-check.sh`, generalised from koinori `origin/qa` 217b3f179), the secret scan
-`tools/ci/gitleaks-install.sh` and the em-dash check `tools/ci/trailer.py`, each fetched from this
+`tools/ci/gitleaks-install.sh` and the em-dash check, each fetched from this
 repository at the workflow's own commit, as the OpenSpec workflows do (below). Their tests run in
 `self-test.yml` on hosted Ubuntu against stubs, never a real simulator.
 
@@ -46,8 +46,7 @@ jobs:
       build: npm run build
 ```
 - **`em-dash-check.yml`** - the house-style job: fails when a PR or push adds a line containing an
-  em dash, or when the PR body or a commit message the PR or push adds carries an AI-attribution
-  trailer (koinori's pattern, any case; `tools/ci/trailer.py`). Diff-only, so old text never blocks new
+  em dash. Diff-only, so old text never blocks new
   work. Inputs: `exclude` (git pathspec globs, one per line, em dashes only), `runs-on`. Callers add
   `edited` to their `pull_request` types so fixing the body re-runs it. Used by plan-bee, website,
   koinori-web and ops (checked 2026-10-23); the iOS apps call it too from ops #345 (`ios-ci.yml` no

@@ -8,10 +8,11 @@ inherits: build the product, then lift the platform out of it.
   names and evolutions. Our first app and the reference implementation.
 - **Sprue** - a Gunpla collection and backlog companion, native iOS. In progress.
 
-**How we build.** Agent-driven development: issue-first, a plan before code, Claude subagents
-implementing in parallel in isolated worktrees, an in-session review on every change, and a staging
-branch that promotes to production. The reusable agents, commands, and conventions are extracted into a
-shared toolkit so each new app starts from a forged toolchain rather than a blank page.
+**How we build.** Agent-driven development: issue-first, a plan before code, and a coding agent
+implementing in isolated worktrees while an orchestrating agent plans, reviews the diff and reads CI.
+Every change gets an in-session review, and a staging branch that promotes to production. The
+conventions each app inherits are extracted into a shared toolkit, so a new app starts from a forged
+toolchain rather than a blank page.
 
 ## Where things live (team)
 
@@ -26,5 +27,5 @@ there:
   flight and what is next.
 
 **The repos:** `ops` (company source-of-truth) · `poke-memory` (product #1) · `sprue` (product #2) ·
-`frazzled-claude` (the shared Claude agent toolkit) · `.github` (shared CI workflows + this profile) ·
-`local-ai-trial` (local-AI research). The map in `ops/architecture.md` explains how they layer.
+`.github` (shared CI workflows + this profile) · `local-ai-trial` (local-AI research). The map in
+`ops/architecture.md` explains how they layer.

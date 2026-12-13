@@ -73,6 +73,21 @@ on:
         description: Job timeout for Engine and app tests, including up to 60 minutes waiting for the build lock.
         type: number
         default: 100
+      persistent-caches:
+        description: >-
+          Keep DerivedData, cloned SwiftPM packages, the engine's SwiftPM build folder and the Xcode compilation
+          cache between runs, under cache-root/<repo> on the runner host, instead of in the workspace that
+          actions/checkout cleans on every run. Off means the old cold build every run.
+        type: boolean
+        default: true
+      cache-root:
+        description: Folder on the runner host holding the per-repo caches. Empty means ~/Library/Caches/frazzled-ci.
+        type: string
+        default: ''
+      cache-cap-gb:
+        description: A repo's cache folder over this size (GB) is deleted whole before the build, so it cannot fill the disk.
+        type: number
+        default: 20
 
 permissions:
   contents: read
@@ -134,22 +149,59 @@ jobs:
             exit 1
           fi
 
+      # PERSISTENT CACHES (CI efficiency audit, 13 December 2026). actions/checkout cleans the workspace
+      # (git clean -ffdx) on every run, so DerivedData at build/ci, the SwiftPM checkouts inside it and the
+      # engine's .build folder were thrown away each time: every run was a cold build plus a full package
+      # resolve. They now live outside the workspace, one folder per repo (each repo has one Xcode runner,
+      # so one job at a time uses a folder). Xcode 26+ compilation caching is switched on with its store in
+      # the same folder, so even a run that has to rebuild reuses unchanged compilations. A folder over
+      # cache-cap-gb is deleted whole first. To fall back: persistent-caches: false.
+      - name: Prepare the persistent build caches
+        id: cache
+        timeout-minutes: 5
+        env:
+          ENABLED: ${{ inputs.persistent-caches }}
+          ROOT: ${{ inputs.cache-root }}
+          CAP_GB: ${{ inputs.cache-cap-gb }}
+        run: |
+          set -euo pipefail
+          if [ "$ENABLED" != "true" ]; then echo "dir=" >> "$GITHUB_OUTPUT"; echo "Persistent caches off."; exit 0; fi
+          dir="${ROOT:-$HOME/Library/Caches/frazzled-ci}/${GITHUB_REPOSITORY#*/}"
+          mkdir -p "$dir"
+          kb=$(du -sk "$dir" | cut -f1)
+          if [ "$kb" -gt $(( CAP_GB * 1024 * 1024 )) ]; then
+            echo "::notice::$dir is $(( kb / 1024 / 1024 )) GB, over the ${CAP_GB} GB cap; starting it afresh."
+            rm -rf "${dir:?}" && mkdir -p "$dir"
+          fi
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
+          echo "Build caches: $dir ($(( kb / 1024 )) MB)"
+
       # One step, so one wait for the lock. The app tests run on this repo's own erased CI simulator,
       # by UDID, and are retried once only on the simulator launch-failure signature.
       - name: Engine and app tests (under the host build lock)
         timeout-minutes: 90
+        env:
+          CACHE_DIR: ${{ steps.cache.outputs.dir }}
         run: |
           set -euo pipefail
           export IOS_TOOLS="$RUNNER_TEMP/frazzled-openspec-tools/tools/ios"
+          export SWIFT_ARGS="" XCODE_CACHE_ARGS="-derivedDataPath build/ci"
+          if [ -n "$CACHE_DIR" ]; then
+            SWIFT_ARGS="--scratch-path $CACHE_DIR/engine-build"
+            XCODE_CACHE_ARGS="-derivedDataPath $CACHE_DIR/DerivedData -clonedSourcePackagesDirPath $CACHE_DIR/SourcePackages COMPILATION_CACHE_ENABLE_CACHING=YES COMPILATION_CACHE_CAS_PATH=$CACHE_DIR/CompilationCache.noindex"
+          fi
           bash "$IOS_TOOLS/with-build-lock.sh" --label "${GITHUB_REPOSITORY#*/} CI" -- bash -c '
             set -euo pipefail
-            swift test --package-path "$ENGINE_PACKAGE"
+            # SWIFT_ARGS and XCODE_CACHE_ARGS are built above from a path with no spaces; split on purpose.
+            # shellcheck disable=SC2086
+            swift test --package-path "$ENGINE_PACKAGE" $SWIFT_ARGS
             udid=$(bash "$IOS_TOOLS/ci-sim.sh" preboot "$SIMULATOR" | tail -n1)
+            # shellcheck disable=SC2086
             bash "$IOS_TOOLS/retry-test-on-launch-failure.sh" "$udid" \
               xcodebuild test -project "$PROJECT" -scheme "$SCHEME" \
               -destination "platform=iOS Simulator,id=$udid" -parallel-testing-enabled NO \
               -test-timeouts-enabled YES -default-test-execution-time-allowance "$ALLOWANCE" \
-              -derivedDataPath build/ci CODE_SIGNING_ALLOWED=NO -quiet'
+              $XCODE_CACHE_ARGS CODE_SIGNING_ALLOWED=NO -quiet'
 
       - name: Reap after
         if: always()

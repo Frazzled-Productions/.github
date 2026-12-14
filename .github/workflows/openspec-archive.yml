@@ -46,7 +46,7 @@ name: OpenSpec archive (reusable)
 # for more than stuck-minutes, with its checks, so a refused approval or a failed check never goes
 # unnoticed.
 #
-# Any failure opens (or comments on) an issue labelled "openspec" with the output; nothing lands. The
+# Any failure opens an issue labelled "openspec" with the output (a repeat edits the open one in place, no comment); nothing lands. The
 # failing step ends with a "Why the OpenSpec archive failed" block holding the real error lines (also
 # ::error:: annotations), and the issue opens with them (tools/openspec/report-failure.sh), so the
 # script Actions echoes at the start of each step is never taken for the error.

@@ -5,6 +5,7 @@ list per line in tmp/gh-calls.jsonl) and answers from environment variables:
   FAKE_GH_ISSUES  the JSON printed for `gh issue list` (default "[]")
   FAKE_GH_FAIL    calls whose joined arguments contain this text exit 1
   FAKE_GH_CHATTER a line printed before the URL of `gh issue create` or `gh issue comment`
+  FAKE_GH_ISSUE_BODY the body printed for `gh issue view N --json body --jq .body` (default "")
   FAKE_GH_API     a JSON object mapping a `gh api` path to the JSON it answers (a GET of a path not
                   in it exits 1 with HTTP 404); with `--jq '.[] | tojson'` a list answer is printed
                   one element per line, as gh prints it
@@ -39,6 +40,8 @@ elif args[:2] == ["issue", "create"]:
     if os.environ.get("FAKE_GH_CHATTER"):
         print(os.environ["FAKE_GH_CHATTER"], file=sys.stderr)
     print("ISSUE_URL")
+elif args[:2] == ["issue", "view"]:
+    print(os.environ.get("FAKE_GH_ISSUE_BODY", ""))
 elif args[:2] == ["issue", "comment"]:
     if os.environ.get("FAKE_GH_CHATTER"):
         print(os.environ["FAKE_GH_CHATTER"], file=sys.stderr)

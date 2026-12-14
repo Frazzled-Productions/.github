@@ -1,4 +1,6 @@
 """Tests for approve_runs.py. Run: python3 -m unittest discover -s tools/openspec -p 'test_*.py'"""
+import contextlib
+import io
 import os
 import sys
 import unittest
@@ -45,6 +47,17 @@ def go(fake, diff_ok=True, extra=()):
 
 
 class ApproveRuns(unittest.TestCase):
+    def test_a_gh_failure_is_reported_with_its_error_not_a_traceback(self):
+        def failing_api(path):
+            raise approve_runs.GhError(f"gh api {path} failed (exit 1): HTTP 502: Bad Gateway")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = approve_runs.main(["x", REPO, "7", SHA], api=failing_api, post=lambda _p: None,
+                                     diff_ok=lambda _r: True, sleep=lambda _s: None, polls=1)
+        self.assertEqual(code, 1)
+        self.assertIn("::error::approve_runs: gh api repos/", out.getvalue())
+        self.assertIn("HTTP 502: Bad Gateway", out.getvalue())
+
     def test_approves_the_bots_own_held_runs(self):
         f = Fake(pr(), [run(1), run(2)])
         self.assertEqual(go(f), 0)

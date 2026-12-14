@@ -22,12 +22,12 @@ approval, and exits 1 if any guard fails or a held run is left unapproved.
 """
 import json
 import pathlib
-import subprocess
 import sys
 import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "ci"))
 import changed_files  # noqa: E402
+from gh_call import GhError, run_gh  # noqa: E402
 
 BOT = "github-actions[bot]"
 BRANCH = "openspec-archive"
@@ -35,12 +35,11 @@ BASE = "main"
 
 
 def gh_api(path):
-    out = subprocess.run(["gh", "api", path], check=True, capture_output=True, text=True).stdout
-    return json.loads(out)
+    return json.loads(run_gh(["api", path]))
 
 
 def gh_post(path):
-    subprocess.run(["gh", "api", "-X", "POST", path], check=True, capture_output=True, text=True)
+    run_gh(["api", "-X", "POST", path])
 
 
 def pr_guards(pr, repo, expected_sha, branch=BRANCH, base_branch=BASE):
@@ -93,6 +92,15 @@ def parse_args(argv):
 
 
 def main(argv, api=gh_api, post=gh_post, diff_ok=None, sleep=time.sleep, polls=9, wait=10):
+    """Exit code; a gh failure that survives its retries is printed with gh's own error, never a traceback."""
+    try:
+        return approve(argv, api, post, diff_ok, sleep, polls, wait)
+    except GhError as e:
+        print(f"::error::approve_runs: {e}")
+        return 1
+
+
+def approve(argv, api, post, diff_ok, sleep, polls, wait):
     args = parse_args(argv)
     if args is None:
         print(__doc__, file=sys.stderr)

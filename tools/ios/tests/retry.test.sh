@@ -90,6 +90,29 @@ scenario "$ASSERT" 65 "Test run passed" 0
 if [ "$RC" -eq 65 ] && [ "$ATTEMPTS" -eq 1 ]; then ok "a plain test failure: no retry"
 else bad "plain failure: rc $RC, attempts $ATTEMPTS"; fi
 
+# .github #29: real failures the classifier must see beside a launch signature, and UI-query
+# timeouts that count as the launch flake only before any test has started.
+for real in "error: -[RoastConductorTests.FooTests testBar] : failed: caught error: \"decodingFailed\"" \
+            "error: -[RoastConductorTests.FooTests testBar] : XCTUnwrap failed: expected non-nil value" \
+            "RoastConductorUITests-Runner (12345) Restarting after unexpected exit, crash, or test timeout"; do
+  scenario "$LAUNCH
+$real" 65 "Test run passed" 0
+  if [ "$RC" -eq 65 ] && [ "$ATTEMPTS" -eq 1 ]; then ok "launch signature plus '${real:0:60}': no retry"
+  else bad "signature plus real failure '${real:0:60}': rc $RC, attempts $ATTEMPTS"; fi
+done
+
+UIQ="Test Case '-[RoastConductorUITests.FlowTests testRoast]' started.
+	t =    30.01s Timed out while evaluating UI query.
+** TEST FAILED **"
+scenario "$UIQ" 65 "Test run passed" 0
+if [ "$RC" -eq 65 ] && [ "$ATTEMPTS" -eq 1 ]; then ok "UI-query timeout inside a started test: real, no retry"
+else bad "UI-query timeout after a test started: rc $RC, attempts $ATTEMPTS"; fi
+
+scenario "Failed to get matching snapshots: Timed out while evaluating UI query.
+** TEST FAILED **" 65 "Test run passed" 0
+if [ "$RC" -eq 0 ] && [ "$ATTEMPTS" -eq 2 ]; then ok "UI-query timeout before any test started: retried once"
+else bad "UI-query timeout before any test: rc $RC, attempts $ATTEMPTS"; fi
+
 scenario "$LAUNCH" 65 "$LAUNCH" 65 "Test run passed" 0
 if [ "$RC" -eq 65 ] && [ "$ATTEMPTS" -eq 2 ]; then ok "two launch failures: stops after the second attempt"
 else bad "launch flake twice: rc $RC, attempts $ATTEMPTS (one retry only)"; fi

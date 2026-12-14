@@ -16,5 +16,5 @@
 
 ## Linked issue
 
-<!-- Default is Refs. Change to "Closes #" only when every acceptance criterion is met and "Not done" says Nothing. -->
+<!-- Proposal or partial PR: "Refs #N". Build or fast-path PR: one "Closes #N" line per issue on the proposal's "Fixes:" line (GitHub closes only the first issue in "Closes #1 and #2"); app repos: the qa -> main promotion PR carries them. Any other PR: "Closes #N" only when every acceptance criterion is met and "Not done" says Nothing, otherwise "Refs #N". -->
 Refs #

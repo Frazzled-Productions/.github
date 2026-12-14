@@ -1,6 +1,8 @@
 # Sourced by the reusable workflow openspec-archive.yml (Frazzled-Productions/.github).
 # Defines LOG (append command output to it) and fail <what> <why>: opens an issue labelled "openspec" titled
-# "OpenSpec archive failed: <what>" (or comments on the open one), starting with the real error lines
+# "OpenSpec archive failed: <what>" (or, when one is open, edits its body in place with the newest failure
+# and the count of failed runs, adding no comment, so a repeat sends no new notice: .github #45), starting
+# with the real error lines
 # (tools/openspec/failure_lines.py), then ends the step's output with the "Why the OpenSpec archive failed"
 # block (the reason and those lines as ::error:: annotations, the issue link) and exits 1. The block is
 # last so the real error is the end of the log, never the step's echoed script (roast-conductor #186).
@@ -9,7 +11,7 @@ LOG=$(mktemp)
 OPENSPEC_TOOLS_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 fail() {
-  local what=$1 why=$2 title="OpenSpec archive failed: $1" body existing errors link budget w
+  local what=$1 why=$2 title="OpenSpec archive failed: $1" body existing errors link budget w marker runs
   errors=$(python3 "$OPENSPEC_TOOLS_DIR/failure_lines.py" text "$LOG")
   # GitHub refuses an issue body over 65536 characters: the full output gets what the rest leaves.
   budget=$((58000 - ${#errors} - ${#why}))
@@ -23,13 +25,27 @@ fail() {
   # The title is passed to jq as data (--arg), never spliced into the filter.
   existing=$(gh issue list --state open --label openspec --limit 100 --json number,title \
     | jq -r --arg t "$title" '.[] | select(.title == $t) | .number' | head -1)
-  if [ -n "$existing" ]; then link=$(gh issue comment "$existing" --body "$body" 2>&1)
-  else link=$(gh issue create --title "$title" --label openspec --body "$body" 2>&1); fi
-  # shellcheck disable=SC2181 # the status of the assignment just above
-  if [ $? -ne 0 ] || [ -z "$link" ]; then
-    link="Could not open or comment on the issue: $(tr '\n' ' ' <<< "$link")"
+  # The failed-run count rides in a hidden marker at the end of the body; an issue opened before the
+  # marker existed counts as one earlier run.
+  marker='<!-- openspec-archive-failed-runs: %s -->'
+  if [ -n "$existing" ]; then
+    runs=$(gh issue view "$existing" --json body --jq .body 2>/dev/null \
+      | sed -n -E 's/.*<!-- openspec-archive-failed-runs: ([0-9]+) -->.*/\1/p' | tail -n 1)
+    runs=$(( ${runs:-1} + 1 ))
+    body=$(printf "**Failed runs so far: %s.** The newest failure is below; each later failing run edits this issue instead of commenting.\n\n%s\n\n$marker" \
+      "$runs" "$body" "$runs")
+    if link=$(gh issue edit "$existing" --body "$body" 2>&1); then
+      link="https://github.com/$GITHUB_REPOSITORY/issues/$existing"
+    else
+      link="Could not open or update the issue: $(tr '\n' ' ' <<< "$link")"
+    fi
   else
-    link=$(tail -n 1 <<< "$link") # gh prints the URL last
+    body=$(printf "%s\n\n$marker" "$body" 1)
+    if link=$(gh issue create --title "$title" --label openspec --body "$body" 2>&1) && [ -n "$link" ]; then
+      link=$(tail -n 1 <<< "$link") # gh prints the URL last
+    else
+      link="Could not open or update the issue: $(tr '\n' ' ' <<< "$link")"
+    fi
   fi
   echo
   echo "==== Why the OpenSpec archive failed ===="

@@ -81,15 +81,39 @@ class Reporter(unittest.TestCase):
         self.assertNotIn("usually", body)
         self.assertNotIn("✓ spec/alarms", body)
 
-    def test_second_failure_comments_with_the_same_opening(self):
+    def test_second_failure_edits_the_issue_in_place(self):
         issues = json.dumps([{"number": 7, "title": "OpenSpec archive failed: watch-screenshot-layout"}])
         lines = self.report("watch-screenshot-layout", "Archiving or the checks failed (output below).",
                           FIXTURE_186.read_text(encoding="utf-8"), issues)
-        self.assertFalse([c for c in fakegh.calls(self.dir) if c[:2] == ["issue", "create"]])
-        body = self.body("comment")
+        verbs = [c[:2] for c in fakegh.calls(self.dir)]
+        self.assertNotIn(["issue", "create"], verbs)
+        self.assertNotIn(["issue", "comment"], verbs)  # one notice, never a comment stream (.github #45)
+        body = self.body("edit")
+        self.assertTrue(body.startswith("**Failed runs so far: 2.**"), body[:80])
         self.assertLess(body.index("## Why it failed"), body.index("Run: " + RUN_URL))
         self.assertIn("2 incomplete tasks (9/11 completed)", body.split("Run: ")[0])
-        self.assertEqual(self.tail_block(lines)[-2], "Issue: https://github.com/Frazzled-Productions/example/issues/7#issuecomment-1")
+        self.assertTrue(body.endswith("<!-- openspec-archive-failed-runs: 2 -->"))
+        self.assertEqual(self.tail_block(lines)[-2], "Issue: https://github.com/Frazzled-Productions/example/issues/7")
+
+    def test_a_later_failure_counts_on_from_the_marker(self):
+        issues = json.dumps([{"number": 7, "title": "OpenSpec archive failed: add-x"}])
+        self.env["FAKE_GH_ISSUE_BODY"] = "**Failed runs so far: 2.** old\n\n<!-- openspec-archive-failed-runs: 2 -->"
+        self.report("add-x", "Could not push.", "PROBLEM: push refused\n", issues)
+        body = self.body("edit")
+        self.assertTrue(body.startswith("**Failed runs so far: 3.**"), body[:80])
+        self.assertTrue(body.endswith("<!-- openspec-archive-failed-runs: 3 -->"))
+        self.assertNotIn(" old", body)  # the body is replaced, not appended to
+
+    def test_the_issue_cannot_be_edited(self):
+        issues = json.dumps([{"number": 7, "title": "OpenSpec archive failed: add-x"}])
+        self.env["FAKE_GH_FAIL"] = "issue edit"
+        block = self.tail_block(self.report("add-x", "Could not push.", "PROBLEM: push refused\n", issues))
+        self.assertEqual(block[-1], NOTE)
+        self.assertIn("Could not open or update the issue", block[-2])
+
+    def test_a_new_issue_starts_the_count(self):
+        self.report("add-x", "Could not push.", "PROBLEM: push refused\n")
+        self.assertTrue(self.body("create").endswith("<!-- openspec-archive-failed-runs: 1 -->"))
 
     def test_no_problem_lines_gives_the_last_20_lines(self):
         log = "".join(f"line {n}\n" for n in range(1, 31)) + "HTTP 403: GitHub Actions is not permitted to create pull requests\n"
@@ -121,7 +145,7 @@ class Reporter(unittest.TestCase):
         self.env["FAKE_GH_FAIL"] = "issue create"
         block = self.tail_block(self.report("add-x", "Could not push.", "PROBLEM: push refused\n"))
         self.assertEqual(block[-1], NOTE)
-        self.assertIn("Could not open or comment on the issue", block[-2])
+        self.assertIn("Could not open or update the issue", block[-2])
         self.assertTrue(any("PROBLEM: push refused" in line for line in block))
 
     def test_each_problem_block_ends_at_the_next_command(self):

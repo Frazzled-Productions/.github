@@ -24,8 +24,12 @@ import argparse
 import json
 import os
 import re
+import pathlib
 import subprocess
 import sys
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "ci"))
+from gh_call import GhError, run_gh  # noqa: E402
 
 DELTA_RE = re.compile(r"^openspec/changes/(?!archive/)([^/]+)/specs/([^/]+)/spec\.md$")
 SECTION_RE = re.compile(r"^##\s+(ADDED|MODIFIED|REMOVED|RENAMED)\s+Requirements\s*$", re.I)
@@ -85,7 +89,7 @@ def main_titles(main_ref, capability):
 
 
 def gh_json(*args):
-    return json.loads(subprocess.run(["gh", *args], check=True, capture_output=True, text=True).stdout or "null")
+    return json.loads(run_gh(list(args)) or "null")
 
 
 def gh_raw(repo, path, ref):
@@ -162,7 +166,11 @@ def main():
     a = ap.parse_args()
 
     if a.pr:
-        this_files, others = live_inputs(a.repo, a.pr)
+        try:
+            this_files, others = live_inputs(a.repo, a.pr)
+        except GhError as e:
+            print(f"::error::OpenSpec overlap could not read the open pull requests, so nothing was checked: {e}")
+            return 1
     else:
         this_files = {p: open(p, encoding="utf-8").read() for p in a.this_files or []}
         others = json.load(open(a.others_json, encoding="utf-8")) if a.others_json else {}

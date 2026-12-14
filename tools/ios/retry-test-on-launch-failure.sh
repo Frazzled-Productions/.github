@@ -11,8 +11,9 @@
 # Default-deny: retry only when ALL hold:
 #   1. the run failed (non-zero exit), AND
 #   2. the log has the launch-failure signature (LAUNCH_FAILURE_RE), AND
-#   3. the log has NO test-assertion failure (XCTAssert, XCTFail, Swift Testing's "recorded an issue"
-#      or its cross mark), AND
+#   3. the log has NO real test failure (XCTAssert, XCTFail, XCTUnwrap, a thrown error ("failed: caught
+#      error"), an app crash ("Restarting after unexpected exit"), Swift Testing's "recorded an issue" or
+#      its cross mark), AND
 #   4. the log has NO build failure ("** BUILD FAILED **", "The following build commands failed").
 # Anything else fails at once with the original exit code. Before the retry the same UDID is shut
 # down, erased, booted and waited for, so the command's `-destination id=<udid>` stays valid, and the
@@ -28,10 +29,14 @@ if [ "$#" -eq 0 ]; then
   exit 2
 fi
 
-# The launch and UI-query infrastructure signatures, as koinori lists them (each entry is dated and
-# explained in koinori's copy). "No such process" is anchored to a launch-failure context.
-LAUNCH_FAILURE_RE='Simulator device failed to launch|Failed to install or launch the test runner|Failed to get launch progress|did not return a process handle|failed to launch.*No such process|Failed to get matching snapshots|Timed out while evaluating UI query|test runner timed out while preparing to run tests|test runner hung before establishing connection|Failed to get screenshot|Timed out while requesting screenshot'
-REAL_TEST_FAILURE_RE="XCTAssert|XCTFail|recorded an issue|✘"
+# The launch infrastructure signatures, as koinori lists them (each entry is dated and explained in
+# koinori's copy). "No such process" is anchored to a launch-failure context.
+LAUNCH_FAILURE_RE='Simulator device failed to launch|Failed to install or launch the test runner|Failed to get launch progress|did not return a process handle|failed to launch.*No such process|test runner timed out while preparing to run tests|test runner hung before establishing connection|Failed to get screenshot|Timed out while requesting screenshot'
+# A UI test prints these too when the element it waits for never appears, which is a real app or test
+# bug (.github #29), so they count as the launch flake only when no test had started.
+UI_QUERY_RE='Failed to get matching snapshots|Timed out while evaluating UI query'
+TEST_STARTED_RE="Test Case '.*' started|Test .* started\\."
+REAL_TEST_FAILURE_RE="XCTAssert|XCTFail|XCTUnwrap failed|failed: caught error|Restarting after unexpected exit|recorded an issue|✘"
 COMPILE_FAILURE_RE='\*\* BUILD FAILED \*\*|The following build commands failed'
 MAX_ATTEMPTS=2
 
@@ -75,7 +80,8 @@ while : ; do
   fi
 
   is_launch_flake=0
-  if grep -qE "$LAUNCH_FAILURE_RE" "$log" \
+  if { grep -qE "$LAUNCH_FAILURE_RE" "$log" \
+       || { grep -qE "$UI_QUERY_RE" "$log" && ! grep -qE "$TEST_STARTED_RE" "$log"; }; } \
      && ! grep -qE "$REAL_TEST_FAILURE_RE" "$log" \
      && ! grep -qE "$COMPILE_FAILURE_RE" "$log"; then
     is_launch_flake=1

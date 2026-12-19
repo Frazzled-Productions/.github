@@ -12,6 +12,12 @@ OPENSPEC_ROOT).
                                name that is not kebab-case is never left out, so the workflow's name
                                guard still sees it. If the task counts cannot be read it prints no
                                names and exits 1 (koinori #2591)
+  archive.py list --skip-incomplete
+                               the same, less each incomplete change (at least one unticked task,
+                               by `openspec list --json`), printing a `::warning::` annotation to
+                               stderr for each skipped change; a folder name that is not kebab-case
+                               is never left out, so the workflow's name guard still sees it. If the
+                               task counts cannot be read it prints no names and exits 1
   archive.py archive <name>    run `openspec archive <name> --yes`, then the checks below
   archive.py check             run the checks only
   archive.py simulate [--changed-files FILE]
@@ -74,8 +80,8 @@ def active_changes():
 KEBAB = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 
 
-def not_started(names):
-    """The names among `names` with at least one task and none ticked, by `openspec list --json`.
+def task_counts():
+    """Return {name: (completed, total)} from `openspec list --json`.
 
     Called directly rather than through run(), which echoes to stdout and joins stderr: stdout here is
     the workflow's list of names to archive, and the JSON must be parsed alone. Raises RuntimeError
@@ -87,11 +93,41 @@ def not_started(names):
     if proc.returncode != 0:
         raise RuntimeError(f"openspec list --json failed (exit {proc.returncode}): {proc.stderr.strip()}")
     try:
-        counts = {c["name"]: c for c in json.loads(proc.stdout)["changes"]}
+        changes = json.loads(proc.stdout)["changes"]
+        if not isinstance(changes, list):
+            raise TypeError("'changes' is not a list")
+        counts = {}
+        for c in changes:
+            name = c["name"]
+            total = c["totalTasks"]
+            completed = c["completedTasks"]
+            if not isinstance(name, str) or type(total) is not int or type(completed) is not int:
+                raise TypeError("unexpected change entry shape")
+            counts[name] = (completed, total)
+        return counts
     except (ValueError, KeyError, TypeError) as e:
         raise RuntimeError(f"openspec list --json gave output that could not be read ({e})")
+
+
+def not_started(names):
+    """The names among `names` with at least one task and none ticked, by `openspec list --json`."""
+    counts = task_counts()
     return [n for n in names if KEBAB.match(n) and n in counts
-            and counts[n].get("totalTasks", 0) > 0 and counts[n].get("completedTasks", 0) == 0]
+            and counts[n][1] > 0 and counts[n][0] == 0]
+
+
+def incomplete(names):
+    """Mapping {name: (completed, total)} for kebab-case names in `names` with unticked tasks."""
+    counts = task_counts()
+    return {
+        n: counts[n]
+        for n in names
+        if KEBAB.match(n) and n in counts and counts[n][1] > 0 and counts[n][0] < counts[n][1]
+    }
+
+
+def encode_annotation(text):
+    return text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
 
 
 def purpose_problems(root):
@@ -233,6 +269,26 @@ def main(argv):
         for name in names:
             if name in skipped:
                 print(f"Not started (no task ticked), left in place: {name}", file=sys.stderr)
+            else:
+                print(name)
+        return 0
+    if argv == ["list", "--skip-incomplete"]:
+        names = active_changes()
+        try:
+            skipped = incomplete(names) if names else {}
+        except RuntimeError as e:
+            print(f"PROBLEM: {e}", file=sys.stderr)
+            return 1
+        for name in names:
+            if name in skipped:
+                completed, total = skipped[name]
+                remaining = total - completed
+                noun = "task" if remaining == 1 else "tasks"
+                msg = (
+                    f"Skipping incomplete OpenSpec change '{name}': {remaining} unticked {noun} "
+                    f"({completed}/{total} completed). Tick done tasks or move remaining ones to an issue so it can archive."
+                )
+                print(f"::warning::{encode_annotation(msg)}", file=sys.stderr)
             else:
                 print(name)
         return 0

@@ -99,11 +99,15 @@ checksum-verified OpenSpec binary with `tools/ci/openspec-install.sh`, the only 
 version, on Linux X64 and macOS ARM64. `install-openspec` is still accepted and does nothing. Snippets are
 in each file's header.
 - **`openspec-archive.yml`** - the archive bot. On the caller's push to the base branch (or "Run
-  workflow") it archives each merged change with `openspec archive <name> --yes`, checks the result
+  workflow") it validates and archives each active change independently with `openspec archive <name> --yes`, checks the result
   (`tools/openspec/archive.py`), pushes the archive branch, opens the PR, approves that PR's own held
   checks (`tools/openspec/approve_runs.py`: only the bot's own PR, from the archive branch into the base
   branch in the same repository, at the commit just pushed, with only plain files under `openspec/`
-  changed, and only held `pull_request` runs the bot triggered) and turns on auto-merge. It first stops
+  changed, and only held `pull_request` runs the bot triggered) and turns on auto-merge. Incomplete
+  changes (one or more unticked tasks by `openspec list --json`) are skipped with a `::warning::`
+  annotation and left in place so they never block completed changes from archiving; if a completed
+  change fails archiving or strict checks, its working-tree edits are rolled back so other completed
+  changes still archive cleanly before the failed change is reported. It first stops
   if the base branch's ruleset requires a check not in `required-contexts`. On the caller's `schedule`
   it instead runs the stuck job: an issue when an archive PR has been open longer than `stuck-minutes`.
   Failures open an issue labelled `openspec`, which opens with the real error lines; a later failure of the same change edits that issue in place (the newest error, the run link and how many runs have failed) and adds no comment, so it notifies once (.github #45); the
@@ -111,11 +115,9 @@ in each file's header.
   change, the bot comments on its own failure issue for it (linking the run and the archive PR) and
   closes it, once auto-merge is on (if a check then fails, the stuck job opens its own issue). Inputs: `required-contexts` (required, one
   per line), optional `runs-on`, `archive-branch` (default `openspec-archive`), `base-branch` (`main`),
-  `stuck-minutes` (30), `skip-not-started` (false: when true, a change with at least one task and none
-  ticked is left in place and named in the run log rather than failing the run, for repos whose
-  approved proposals merge to the base branch before their build; a build merged with no task ticked is
-  then skipped too, and `archive.py simulate` in the overlap check does not know about the skip),
-  `install-openspec`. Past 200 characters of change names, the PR title and any failure issue's title
+  `stuck-minutes` (30), `skip-not-started` (no longer used, kept so existing callers still work; every
+  incomplete change with unticked tasks is now skipped with a warning annotation, while `archive.py
+  simulate` in the overlap check does not skip them), `install-openspec`. Past 200 characters of change names, the PR title and any failure issue's title
   give the count and the bodies keep the list. The caller job grants `actions: write`, `contents: write`,
   `pull-requests: write`, `issues: write`, `checks: read`; the repo needs "Allow GitHub Actions to
   create and approve pull requests".

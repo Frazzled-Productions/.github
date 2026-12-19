@@ -1,4 +1,4 @@
-"""Tests for archive.py check, simulate and list --skip-not-started. Run: python3 -m unittest discover -s tools/openspec -p 'test_*.py'
+"""Tests for archive.py check, simulate, list --skip-not-started and list --skip-incomplete. Run: python3 -m unittest discover -s tools/openspec -p 'test_*.py'
 Needs the openspec CLI (the pinned binary on self-test)."""
 import contextlib
 import importlib
@@ -373,6 +373,89 @@ class ListSkipNotStarted(unittest.TestCase):
         code, out, err = self.listed("--skip-not-started")
         self.assertEqual(code, 0, err)
         self.assertEqual(out, "")
+
+
+class ListSkipIncomplete(unittest.TestCase):
+    """archive.py list --skip-incomplete: any change with unticked tasks is skipped with a warning."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = pathlib.Path(self.tmp.name) / "repo"
+        (self.root / "openspec/specs").mkdir(parents=True)
+        (self.root / "openspec/changes/archive").mkdir(parents=True)
+        os.environ["OPENSPEC_ROOT"] = str(self.root)
+        sys.path.insert(0, HERE)
+        import archive
+        self.archive = importlib.reload(archive)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+        del os.environ["OPENSPEC_ROOT"]
+
+    def change(self, name, tasks=None):
+        d = self.root / "openspec/changes" / name
+        d.mkdir(parents=True)
+        (d / "proposal.md").write_text(PROPOSAL)
+        if tasks is not None:
+            (d / "tasks.md").write_text("# Tasks\n\n## 1. Work\n\n" + tasks)
+
+    def listed(self, *args):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = self.archive.main(["list", *args])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_partly_ticked_and_not_started_are_skipped_with_warning_annotations(self):
+        self.change("a-proposal", "- [ ] 1.1 a\n- [ ] 1.2 b\n")
+        self.change("b-partial", "- [x] 1.1 a\n- [x] 1.2 b\n- [x] 1.3 c\n- [x] 1.4 d\n- [x] 1.5 e\n- [ ] 1.6 f\n")
+        self.change("c-done", "- [x] 1.1 a\n- [x] 1.2 b\n")
+        self.change("d-no-tasks")
+        code, out, err = self.listed("--skip-incomplete")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out, "c-done\nd-no-tasks\n")
+        self.assertIn("::warning::", err)
+        self.assertIn("a-proposal", err)
+        self.assertIn("2 unticked tasks (0/2 completed)", err)
+        self.assertIn("b-partial", err)
+        self.assertIn("1 unticked task (5/6 completed)", err)
+
+    def test_non_kebab_folder_with_unticked_tasks_is_kept_for_the_guard(self):
+        self.change("Bad_Name", "- [x] 1.1 a\n- [ ] 1.2 b\n")
+        code, out, err = self.listed("--skip-incomplete")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out.split(), ["Bad_Name"])
+        self.assertEqual(err, "")
+
+    def test_openspec_list_failing_exits_non_zero_with_no_names(self):
+        self.change("built", "- [x] 1.1 a\n")
+        fake = pathlib.Path(self.tmp.name) / "bin"
+        fake.mkdir()
+        (fake / "openspec").write_text("#!/bin/sh\necho broken >&2\nexit 7\n")
+        (fake / "openspec").chmod(0o755)
+        self.archive.ENV["PATH"] = f"{fake}:/usr/bin:/bin"
+        code, out, err = self.listed("--skip-incomplete")
+        self.assertNotEqual(code, 0)
+        self.assertEqual(out, "")
+        self.assertIn("PROBLEM:", err)
+        self.assertIn("openspec list --json", err)
+
+    def test_malformed_task_counts_exits_non_zero_with_no_names(self):
+        self.change("built", "- [x] 1.1 a\n")
+        fake = pathlib.Path(self.tmp.name) / "bin"
+        fake.mkdir()
+        (fake / "openspec").write_text('#!/bin/sh\necho \'{"changes": [{"name": "built"}]}\'\n')
+        (fake / "openspec").chmod(0o755)
+        self.archive.ENV["PATH"] = f"{fake}:/usr/bin:/bin"
+        code, out, err = self.listed("--skip-incomplete")
+        self.assertNotEqual(code, 0)
+        self.assertEqual(out, "")
+        self.assertIn("PROBLEM:", err)
+
+    def test_no_active_change_lists_nothing(self):
+        code, out, err = self.listed("--skip-incomplete")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out, "")
+        self.assertEqual(err, "")
 
 
 if __name__ == "__main__":

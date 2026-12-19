@@ -191,6 +191,21 @@ class Reporter(unittest.TestCase):
         self.assertIn("::error::Could not push%0D%0Ato 100%25 of main.", block)
         self.assertEqual(block[-1], NOTE)
 
+    def test_report_failure_uses_a_custom_log_without_exiting(self):
+        (self.dir / "global.log").write_text("PROBLEM: unrelated global error\n", encoding="utf-8")
+        (self.dir / "change.log").write_text("PROBLEM: change-specific error\n", encoding="utf-8")
+        script = ('set +e -uo pipefail; source "$1"; cat "$2" >> "$LOG"; '
+                  'report_failure "add-x" "Archiving or the checks failed (output below)." "$3"; echo "CONTINUED"')
+        proc = subprocess.run(
+            ["bash", "-c", script, "bash", str(REPORTER), str(self.dir / "global.log"), str(self.dir / "change.log")],
+            env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("CONTINUED", proc.stdout)
+        body = self.body("create")
+        self.assertIn("change-specific error", body)
+        self.assertNotIn("unrelated global error", body)
+
 
 if __name__ == "__main__":
     unittest.main()

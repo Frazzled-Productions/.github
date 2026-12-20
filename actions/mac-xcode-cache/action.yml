@@ -1,0 +1,92 @@
+name: Mac Xcode persistent cache
+description: >-
+  Prepare repo- and Swift-version-scoped DerivedData, SwiftPM SourcePackages (-clonedSourcePackagesDirPath),
+  engine-build and Xcode compilation caches on a self-hosted Mac runner, with clean invalidation when
+  Package.resolved changes and disk-cap pruning.
+
+inputs:
+  repo:
+    description: Repository short name used to scope the cache folder. Defaults to the current repository name.
+    required: false
+    default: ''
+  cache-root:
+    description: Host folder holding per-repo caches. Empty means ~/Library/Caches/frazzled-ci.
+    required: false
+    default: ''
+  cap-gb:
+    description: Maximum size (GB) per repository cache before obsolete toolchains or the active cache are cleared.
+    required: false
+    default: '20'
+  project:
+    description: Path to the .xcodeproj whose Package.resolved should be fingerprinted, e.g. LoopYear.xcodeproj.
+    required: false
+    default: ''
+  engine-package:
+    description: Path to a local Swift engine package whose Package.resolved should be fingerprinted.
+    required: false
+    default: ''
+  lockfile:
+    description: Optional extra Package.resolved path to include in the invalidation fingerprint.
+    required: false
+    default: ''
+  swift-version:
+    description: Optional Swift version override for cache scoping (defaults to live `swift --version`).
+    required: false
+    default: ''
+
+outputs:
+  cache-dir:
+    description: Active repo and Swift-version cache directory.
+    value: ${{ steps.prepare.outputs.cache-dir }}
+  derived-data-path:
+    description: Path to pass to xcodebuild -derivedDataPath.
+    value: ${{ steps.prepare.outputs.derived-data-path }}
+  source-packages-path:
+    description: Path to pass to xcodebuild -clonedSourcePackagesDirPath.
+    value: ${{ steps.prepare.outputs.source-packages-path }}
+  engine-build-path:
+    description: Path to pass to swift test --scratch-path.
+    value: ${{ steps.prepare.outputs.engine-build-path }}
+  compilation-cache-path:
+    description: Path to pass to COMPILATION_CACHE_CAS_PATH.
+    value: ${{ steps.prepare.outputs.compilation-cache-path }}
+  swift-version:
+    description: Sanitised Swift toolchain slug used for scoping.
+    value: ${{ steps.prepare.outputs.swift-version }}
+  lockfile-hash:
+    description: SHA-256 fingerprint of tracked Package.resolved files, or 'none'.
+    value: ${{ steps.prepare.outputs.lockfile-hash }}
+  invalidated:
+    description: "'true' if caches were cleared because Package.resolved changed, else 'false'."
+    value: ${{ steps.prepare.outputs.invalidated }}
+  xcodebuild-cache-args:
+    description: Ready-to-pass xcodebuild flags for DerivedData, SourcePackages and compilation caching.
+    value: ${{ steps.prepare.outputs.xcodebuild-cache-args }}
+  swift-cache-args:
+    description: Ready-to-pass swift test --scratch-path flag.
+    value: ${{ steps.prepare.outputs.swift-cache-args }}
+
+runs:
+  using: composite
+  steps:
+    - id: prepare
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        INPUT_REPO: ${{ inputs.repo }}
+        INPUT_CACHE_ROOT: ${{ inputs.cache-root }}
+        INPUT_CAP_GB: ${{ inputs.cap-gb }}
+        INPUT_PROJECT: ${{ inputs.project }}
+        INPUT_ENGINE_PACKAGE: ${{ inputs.engine-package }}
+        INPUT_LOCKFILE: ${{ inputs.lockfile }}
+        INPUT_SWIFT_VERSION: ${{ inputs.swift-version }}
+      run: |
+        set -euo pipefail
+        args=(--cap-gb "$INPUT_CAP_GB")
+        [ -n "$INPUT_REPO" ] && args+=(--repo "$INPUT_REPO")
+        [ -n "$INPUT_CACHE_ROOT" ] && args+=(--cache-root "$INPUT_CACHE_ROOT")
+        [ -n "$INPUT_PROJECT" ] && args+=(--project "$INPUT_PROJECT")
+        [ -n "$INPUT_ENGINE_PACKAGE" ] && args+=(--engine-package "$INPUT_ENGINE_PACKAGE")
+        [ -n "$INPUT_LOCKFILE" ] && args+=(--lockfile "$INPUT_LOCKFILE")
+        [ -n "$INPUT_SWIFT_VERSION" ] && args+=(--swift-version "$INPUT_SWIFT_VERSION")
+        bash "$ACTION_PATH/../../tools/ios/prepare-xcode-cache.sh" "${args[@]}"

@@ -22,6 +22,7 @@ COPIES = {
     "context-budget.yml": 1, "em-dash-check.yml": 1, "ios-ci.yml": 3, "ios-testflight.yml": 1,
     "openspec-archive.yml": 2, "openspec-changed-files.yml": 1, "openspec-docs-check.yml": 1,
     "openspec-overlap.yml": 1, "openspec-required.yml": 1, "secret-scan.yml": 1,
+    "swift-pure-core-gate.yml": 1, "visual-evidence.yml": 1,
 }
 WORKFLOWS = sorted((ROOT / ".github/workflows").glob("*.yml"))
 STEP = "- name: Fetch the shared OpenSpec tools at this workflow's commit"

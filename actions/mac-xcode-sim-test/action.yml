@@ -1,0 +1,109 @@
+name: Mac Xcode simulator test with flake hygiene
+description: >-
+  Run xcodebuild test on a dedicated per-repo CI simulator with pre/post process reap, optional
+  host build lock, persistent cache paths and a single clean auto-retry for transient simulator
+  boot or launch infrastructure timeouts without hiding real test or build failures.
+
+inputs:
+  project:
+    description: Path to the .xcodeproj (mutually exclusive with workspace).
+    required: false
+    default: ''
+  workspace:
+    description: Path to the .xcworkspace (mutually exclusive with project).
+    required: false
+    default: ''
+  scheme:
+    description: Xcode scheme to test.
+    required: true
+  simulator:
+    description: Simulator device model, e.g. iPhone 18 Pro.
+    required: false
+    default: iPhone 18 Pro
+  ci-simulator-name:
+    description: Name of this repo's dedicated CI simulator. Empty derives <RepoPascalCase>-CI-iPhone.
+    required: false
+    default: ''
+  test-time-allowance:
+    description: Per-test timeout in seconds (-default-test-execution-time-allowance).
+    required: false
+    default: '120'
+  derived-data-path:
+    description: Optional -derivedDataPath (e.g. from actions/mac-xcode-cache).
+    required: false
+    default: ''
+  source-packages-path:
+    description: Optional -clonedSourcePackagesDirPath (e.g. from actions/mac-xcode-cache).
+    required: false
+    default: ''
+  compilation-cache-path:
+    description: Optional COMPILATION_CACHE_CAS_PATH (e.g. from actions/mac-xcode-cache).
+    required: false
+    default: ''
+  result-bundle-path:
+    description: Optional -resultBundlePath (cleaned automatically before a flake retry).
+    required: false
+    default: ''
+  test-plan:
+    description: Optional Xcode test plan name (-testPlan).
+    required: false
+    default: ''
+  only-testing:
+    description: Optional whitespace-separated test identifiers passed as -only-testing:<id>.
+    required: false
+    default: ''
+  use-build-lock:
+    description: Wrap the simulator preboot and xcodebuild test in ops host build lock (with-build-lock.sh).
+    required: false
+    default: 'true'
+  lock-label:
+    description: Optional label for the host build lock.
+    required: false
+    default: ''
+  code-signing-allowed:
+    description: Value passed to CODE_SIGNING_ALLOWED (default NO for simulator tests).
+    required: false
+    default: 'NO'
+
+runs:
+  using: composite
+  steps:
+    - name: Run Xcode simulator tests with reap and single flake retry
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        INPUT_PROJECT: ${{ inputs.project }}
+        INPUT_WORKSPACE: ${{ inputs.workspace }}
+        INPUT_SCHEME: ${{ inputs.scheme }}
+        INPUT_SIMULATOR: ${{ inputs.simulator }}
+        INPUT_CI_SIMULATOR_NAME: ${{ inputs.ci-simulator-name }}
+        INPUT_ALLOWANCE: ${{ inputs.test-time-allowance }}
+        INPUT_DERIVED_DATA: ${{ inputs.derived-data-path }}
+        INPUT_SOURCE_PACKAGES: ${{ inputs.source-packages-path }}
+        INPUT_COMPILATION_CACHE: ${{ inputs.compilation-cache-path }}
+        INPUT_RESULT_BUNDLE: ${{ inputs.result-bundle-path }}
+        INPUT_TEST_PLAN: ${{ inputs.test-plan }}
+        INPUT_ONLY_TESTING: ${{ inputs.only-testing }}
+        INPUT_USE_BUILD_LOCK: ${{ inputs.use-build-lock }}
+        INPUT_LOCK_LABEL: ${{ inputs.lock-label }}
+        INPUT_CODE_SIGNING: ${{ inputs.code-signing-allowed }}
+      run: |
+        set -euo pipefail
+        args=(
+          --scheme "$INPUT_SCHEME"
+          --simulator "$INPUT_SIMULATOR"
+          --test-time-allowance "$INPUT_ALLOWANCE"
+          --use-build-lock "$INPUT_USE_BUILD_LOCK"
+          --code-signing-allowed "$INPUT_CODE_SIGNING"
+        )
+        [ -n "$INPUT_PROJECT" ] && args+=(--project "$INPUT_PROJECT")
+        [ -n "$INPUT_WORKSPACE" ] && args+=(--workspace "$INPUT_WORKSPACE")
+        [ -n "$INPUT_CI_SIMULATOR_NAME" ] && args+=(--ci-simulator-name "$INPUT_CI_SIMULATOR_NAME")
+        [ -n "$INPUT_DERIVED_DATA" ] && args+=(--derived-data-path "$INPUT_DERIVED_DATA")
+        [ -n "$INPUT_SOURCE_PACKAGES" ] && args+=(--source-packages-path "$INPUT_SOURCE_PACKAGES")
+        [ -n "$INPUT_COMPILATION_CACHE" ] && args+=(--compilation-cache-path "$INPUT_COMPILATION_CACHE")
+        [ -n "$INPUT_RESULT_BUNDLE" ] && args+=(--result-bundle-path "$INPUT_RESULT_BUNDLE")
+        [ -n "$INPUT_TEST_PLAN" ] && args+=(--test-plan "$INPUT_TEST_PLAN")
+        [ -n "$INPUT_ONLY_TESTING" ] && args+=(--only-testing "$INPUT_ONLY_TESTING")
+        [ -n "$INPUT_LOCK_LABEL" ] && args+=(--lock-label "$INPUT_LOCK_LABEL")
+        bash "$ACTION_PATH/../../tools/ios/run-sim-tests.sh" "${args[@]}"

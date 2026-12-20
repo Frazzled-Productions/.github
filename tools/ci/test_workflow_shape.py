@@ -57,6 +57,25 @@ class Shape(unittest.TestCase):
         self.assertEqual(names[-1], "Simulated archive", names)
         self.assertIn("      - name: Simulated archive\n        if: ${{ !cancelled() }}\n", text)
 
+    def test_composite_actions_pin_uses_and_avoid_input_injection(self):
+        actions_root = WORKFLOWS.parents[1] / "actions"
+        action_files = sorted(actions_root.glob("*/action.yml"))
+        self.assertGreaterEqual(len(action_files), 3)
+        for path in action_files:
+            text = path.read_text(encoding="utf-8")
+            for m in re.finditer(r"^\s*uses:\s*([^\s#]+)", text, re.M):
+                ref = m.group(1)
+                self.assertRegex(ref, r"@[0-9a-f]{40}$", f"{path}: unpinned action {ref}")
+            # Composite steps must pass inputs via env:, never interpolate ${{ inputs.* }} inside run:.
+            for m in re.finditer(r"run:\s*\|\n((?:        .*\n|\n)*)", text):
+                self.assertNotIn("${{ inputs.", m.group(1), f"{path}: direct inputs interpolation in run:")
+
+    def test_visual_evidence_workflow_uses_light_route_and_pins_upload_artifact(self):
+        text = (WORKFLOWS / "visual-evidence.yml").read_text(encoding="utf-8")
+        self.assertIn("vars.LIGHT_RUNNER", text)
+        self.assertRegex(text, r"actions/upload-artifact@[0-9a-f]{40}")
+        self.assertNotIn("xcodebuild", text)
+
 
 if __name__ == "__main__":
     unittest.main()

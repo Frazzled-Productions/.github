@@ -50,7 +50,7 @@ jobs:
       - name: zizmor
         env:
           GH_TOKEN: ${{ github.token }}
-        run: pipx run zizmor==1.31.1 --format=github .github/workflows/
+        run: pipx run zizmor==1.31.1 --format=github .github/workflows/ actions/
 
   test-integrity:
     name: Test integrity
@@ -193,3 +193,16 @@ jobs:
     uses: ./.github/workflows/context-budget.yml # zizmor: ignore[self-repository]
     with:
       runs-on: '"ubuntu-latest"'
+
+  visual-evidence:
+    name: Visual UI evidence
+    if: github.event_name == 'pull_request'
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: write
+    uses: ./.github/workflows/visual-evidence.yml # zizmor: ignore[self-repository]
+    with:
+      runs-on: '"ubuntu-latest"'
+      warn-only: true
+      post-comment: false

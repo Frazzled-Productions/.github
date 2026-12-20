@@ -1,0 +1,173 @@
+name: Visual UI evidence (reusable)
+
+# Lightweight PR gate and artefact validator for Simulator or browser visual screenshot evidence.
+# Runs on the organisation's light runner pool (or GitHub-hosted Ubuntu on public repos).
+#
+# Two ways callers use it:
+#   1. Standalone PR gate on UI PRs (no Simulator/browser needed in this job): checks whether the PR
+#      touches UI paths (configurable `ui-paths` globs or iOS + web defaults, plus opt-in label
+#      `visual-evidence`). Non-UI PRs pass immediately. UI PRs pass when a `visual-evidence*`
+#      artefact exists on the PR's head SHA (uploaded by `actions/visual-evidence` from a Simulator
+#      or Playwright job) OR the PR body has a `## Visual evidence` section with screenshot proof or
+#      a `no-visual-change: <reason>` note.
+#   2. Directory validation + upload: pass `evidence-dir` to validate committed or pre-generated
+#      screenshots (magic bytes, dimensions, no symlinks, optional light/dark and screen-size
+#      coverage), generate manifest.json + index.html and upload the workflow artefact.
+#
+# Consumer (thin caller in an app or web repo):
+#
+#   name: Visual evidence
+#   on:
+#     pull_request:
+#       types: [opened, edited, synchronize, reopened, labeled]
+#   permissions:
+#     contents: read
+#     actions: read
+#     pull-requests: write
+#   jobs:
+#     visual-evidence:
+#       uses: Frazzled-Productions/.github/.github/workflows/visual-evidence.yml@v1
+#       with:
+#         warn-only: true
+#
+# "edited" matters so adding screenshots or a note under `## Visual evidence` re-runs the gate.
+# Tools (tools/ci/visual_evidence.py) are fetched from this repository at this workflow's commit.
+
+on:
+  workflow_call:
+    inputs:
+      ui-paths:
+        description: Newline-separated glob patterns considered UI files. Empty uses sensible iOS + web defaults.
+        type: string
+        default: ''
+      opt-in-label:
+        description: PR label that forces the visual evidence gate even outside ui-paths.
+        type: string
+        default: visual-evidence
+      evidence-dir:
+        description: Optional local directory of screenshots to validate and upload as an artefact.
+        type: string
+        default: ''
+      artifact-prefix:
+        description: Artefact name (or prefix when checking head-SHA artefacts on the PR).
+        type: string
+        default: visual-evidence
+      retention-days:
+        description: Artefact retention in days when uploading evidence-dir.
+        type: number
+        default: 14
+      min-screenshots:
+        description: Minimum number of valid screenshots required when validating evidence-dir.
+        type: number
+        default: 1
+      require-appearances:
+        description: Optional comma-separated appearances required in screenshot paths (e.g. light,dark).
+        type: string
+        default: ''
+      require-sizes:
+        description: Optional comma-separated screen sizes/viewports required in screenshot paths (e.g. mobile,desktop).
+        type: string
+        default: ''
+      warn-only:
+        description: Report findings as warnings and pass, instead of failing (for phased rollout).
+        type: boolean
+        default: false
+      force:
+        description: Always evaluate visual evidence even when no UI paths changed.
+        type: boolean
+        default: false
+      post-comment:
+        description: Post or update one sticky PR comment with visual evidence status and artefact links.
+        type: boolean
+        default: true
+      runs-on:
+        description: Runner labels as a JSON array or JSON string, or one raw label. Empty means the organisation's LIGHT_RUNNER, else ubuntu-latest.
+        type: string
+        default: ''
+    outputs:
+      ui-changed:
+        description: "'true' when UI paths changed or the check was forced, else 'false'."
+        value: ${{ jobs.visual-evidence.outputs.ui-changed }}
+
+permissions:
+  contents: read
+  actions: read
+  pull-requests: write
+
+jobs:
+  visual-evidence:
+    name: Visual UI evidence
+    runs-on: ${{ inputs.runs-on == '' && fromJSON(vars.LIGHT_RUNNER || '"ubuntu-latest"') || (startsWith(inputs.runs-on, '[') || startsWith(inputs.runs-on, '"')) && fromJSON(inputs.runs-on) || inputs.runs-on }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: write
+    outputs:
+      ui-changed: ${{ steps.check.outputs.ui-changed }}
+    steps:
+      - name: Fetch the shared OpenSpec tools at this workflow's commit
+        env:
+          # job.workflow_repository and job.workflow_sha name this reusable workflow's own repository and
+          # commit (GitHub's contexts reference). Read through toJSON(job) because actionlint 1.7.12
+          # does not know those two properties yet.
+          JOB_CONTEXT: ${{ toJSON(job) }}
+        run: |
+          set -euo pipefail
+          TOOLS_REPO=$(python3 -c 'import json, os; print(json.loads(os.environ["JOB_CONTEXT"]).get("workflow_repository") or "")')
+          TOOLS_SHA=$(python3 -c 'import json, os; print(json.loads(os.environ["JOB_CONTEXT"]).get("workflow_sha") or "")')
+          [[ "$TOOLS_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { echo "::error::job.workflow_repository is '$TOOLS_REPO', not owner/repo."; exit 1; }
+          [[ "$TOOLS_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::job.workflow_sha is '$TOOLS_SHA', not a SHA."; exit 1; }
+          tools="$RUNNER_TEMP/frazzled-openspec-tools"
+          rm -rf "$tools" && git init -q "$tools"
+          git -C "$tools" fetch -q --depth 1 "$GITHUB_SERVER_URL/$TOOLS_REPO" "$TOOLS_SHA"
+          git -C "$tools" checkout -q --detach FETCH_HEAD
+          # job.workflow_sha is the commit, or the tag object when the caller references an annotated tag.
+          # Either way it names exactly one commit, and that must be what is checked out.
+          want=$(git -C "$tools" rev-parse --verify --quiet "$TOOLS_SHA^{commit}") || { echo "::error::$TOOLS_SHA does not name a commit."; exit 1; }
+          if [ "$(git -C "$tools" rev-parse "FETCH_HEAD^{commit}")" != "$want" ] || [ "$(git -C "$tools" rev-parse HEAD)" != "$want" ]; then
+            echo "::error::Fetched the wrong tools commit."; exit 1
+          fi
+          echo "Shared tools: $TOOLS_REPO at $want (job.workflow_sha $TOOLS_SHA)"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - id: check
+        name: Check visual UI evidence
+        env:
+          UI_PATHS: ${{ inputs.ui-paths }}
+          OPT_IN_LABEL: ${{ inputs.opt-in-label }}
+          EVIDENCE_DIR: ${{ inputs.evidence-dir }}
+          ARTIFACT_PREFIX: ${{ inputs.artifact-prefix }}
+          MIN_SCREENSHOTS: ${{ inputs.min-screenshots }}
+          REQUIRE_APPEARANCES: ${{ inputs.require-appearances }}
+          REQUIRE_SIZES: ${{ inputs.require-sizes }}
+          WARN_ONLY: ${{ inputs.warn-only }}
+          FORCE: ${{ inputs.force }}
+          POST_COMMENT: ${{ inputs.post-comment }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 "$RUNNER_TEMP/frazzled-openspec-tools/tools/ci/visual_evidence.py" pr-gate \
+            --ui-paths "$UI_PATHS" \
+            --opt-in-label "$OPT_IN_LABEL" \
+            --evidence-dir "$EVIDENCE_DIR" \
+            --artifact-prefix "$ARTIFACT_PREFIX" \
+            --min-screenshots "$MIN_SCREENSHOTS" \
+            --require-appearances "$REQUIRE_APPEARANCES" \
+            --require-sizes "$REQUIRE_SIZES" \
+            --warn-only "$WARN_ONLY" \
+            --force "$FORCE" \
+            --post-comment "$POST_COMMENT"
+
+      - name: Upload validated visual evidence artefact
+        if: ${{ !cancelled() && inputs.evidence-dir != '' && steps.check.outputs.screenshot-count != '0' && steps.check.outputs.screenshot-count != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.artifact-prefix }}
+          path: ${{ inputs.evidence-dir }}
+          retention-days: ${{ inputs.retention-days }}
+          if-no-files-found: error

@@ -1,0 +1,181 @@
+name: Pure-core Swift gate (reusable)
+
+# Fast PR feedback (<60s) for pure-Swift core/engine packages, run on the organisation's light pool
+# or GitHub-hosted Linux runners without touching Mac Xcode runners or the host build lock.
+# Separates `swift build --build-tests` from `swift test --skip-build` so test execution budgets
+# measure real test runtime rather than cold compilation, and optionally times an invariant/property
+# test subset against its own ceiling.
+#
+# Consumer (thin caller in an iOS/Swift repo, runs on every PR push including drafts):
+#
+#   jobs:
+#     pure-core:
+#       uses: Frazzled-Productions/.github/.github/workflows/swift-pure-core-gate.yml@v1
+#       with:
+#         package-path: LoopYearEngine
+#         max-test-seconds: 60
+#         invariant-filter: InvariantTests
+#         invariant-max-seconds: 30
+#
+# Runner default: empty `runs-on` routes to vars.LIGHT_RUNNER (["light"] on private repos) or
+# GitHub-hosted ubuntu-latest on public repos. Never pass the Mac Xcode runner here.
+# Tools (tools/ios/swift_pure_core_gate.py) are fetched from this repository at this workflow's own
+# commit so a PR cannot change the guard it is judged by.
+
+on:
+  workflow_call:
+    inputs:
+      package-path:
+        description: Path to the pure-core Swift package containing Package.swift, e.g. LoopYearEngine or RoastEngine.
+        type: string
+        required: true
+      job-name:
+        description: Display name for this job (useful when matching a required status check name).
+        type: string
+        default: Pure-core Swift tests
+      filter:
+        description: Optional --filter argument passed to `swift test`.
+        type: string
+        default: ''
+      invariant-filter:
+        description: Optional --filter for invariant or property tests to run and time separately.
+        type: string
+        default: ''
+      max-test-seconds:
+        description: Maximum allowed wall-clock seconds for `swift test --skip-build` (0 disables).
+        type: number
+        default: 60
+      invariant-max-seconds:
+        description: Maximum allowed wall-clock seconds for the optional invariant-filter run (0 disables).
+        type: number
+        default: 30
+      strict-timing:
+        description: "Fail the job when a timing budget is exceeded; false logs a ::warning:: instead."
+        type: boolean
+        default: true
+      parallel:
+        description: Pass --parallel to `swift test`.
+        type: boolean
+        default: true
+      swift-test-args:
+        description: Optional extra whitespace-separated flags for `swift test` (parsed without shell eval).
+        type: string
+        default: ''
+      persistent-cache:
+        description: Reuse SwiftPM build artefacts between runs (local scratch path on self-hosted runners, actions/cache on GitHub-hosted runners).
+        type: boolean
+        default: true
+      cache-root:
+        description: Host folder for self-hosted persistent caches. Empty uses ~/Library/Caches/frazzled-ci (macOS) or ~/.cache/frazzled-ci (Linux).
+        type: string
+        default: ''
+      cache-cap-gb:
+        description: Maximum size (GB) of the self-hosted pure-core cache before pruning.
+        type: number
+        default: 10
+      runs-on:
+        description: Runner labels as a JSON array or JSON string, or one raw label such as ubuntu-latest. Empty means the organisation's LIGHT_RUNNER, else ubuntu-latest.
+        type: string
+        default: ''
+      timeout-minutes:
+        description: Job timeout in minutes.
+        type: number
+        default: 15
+    outputs:
+      build-seconds:
+        description: Duration of `swift build --build-tests` in seconds.
+        value: ${{ jobs.pure-core.outputs.build-seconds }}
+      test-seconds:
+        description: Duration of `swift test --skip-build` in seconds.
+        value: ${{ jobs.pure-core.outputs.test-seconds }}
+      invariant-seconds:
+        description: Duration of the optional invariant-filter run in seconds (empty if unused).
+        value: ${{ jobs.pure-core.outputs.invariant-seconds }}
+
+permissions:
+  contents: read
+
+jobs:
+  pure-core:
+    name: ${{ inputs.job-name }}
+    runs-on: ${{ inputs.runs-on == '' && fromJSON(vars.LIGHT_RUNNER || '"ubuntu-latest"') || (startsWith(inputs.runs-on, '[') || startsWith(inputs.runs-on, '"')) && fromJSON(inputs.runs-on) || inputs.runs-on }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    outputs:
+      build-seconds: ${{ steps.run.outputs.build-seconds }}
+      test-seconds: ${{ steps.run.outputs.test-seconds }}
+      invariant-seconds: ${{ steps.run.outputs.invariant-seconds }}
+    steps:
+      - name: Fetch the shared OpenSpec tools at this workflow's commit
+        env:
+          # job.workflow_repository and job.workflow_sha name this reusable workflow's own repository and
+          # commit (GitHub's contexts reference). Read through toJSON(job) because actionlint 1.7.12
+          # does not know those two properties yet.
+          JOB_CONTEXT: ${{ toJSON(job) }}
+        run: |
+          set -euo pipefail
+          TOOLS_REPO=$(python3 -c 'import json, os; print(json.loads(os.environ["JOB_CONTEXT"]).get("workflow_repository") or "")')
+          TOOLS_SHA=$(python3 -c 'import json, os; print(json.loads(os.environ["JOB_CONTEXT"]).get("workflow_sha") or "")')
+          [[ "$TOOLS_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { echo "::error::job.workflow_repository is '$TOOLS_REPO', not owner/repo."; exit 1; }
+          [[ "$TOOLS_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::job.workflow_sha is '$TOOLS_SHA', not a SHA."; exit 1; }
+          tools="$RUNNER_TEMP/frazzled-openspec-tools"
+          rm -rf "$tools" && git init -q "$tools"
+          git -C "$tools" fetch -q --depth 1 "$GITHUB_SERVER_URL/$TOOLS_REPO" "$TOOLS_SHA"
+          git -C "$tools" checkout -q --detach FETCH_HEAD
+          # job.workflow_sha is the commit, or the tag object when the caller references an annotated tag.
+          # Either way it names exactly one commit, and that must be what is checked out.
+          want=$(git -C "$tools" rev-parse --verify --quiet "$TOOLS_SHA^{commit}") || { echo "::error::$TOOLS_SHA does not name a commit."; exit 1; }
+          if [ "$(git -C "$tools" rev-parse "FETCH_HEAD^{commit}")" != "$want" ] || [ "$(git -C "$tools" rev-parse HEAD)" != "$want" ]; then
+            echo "::error::Fetched the wrong tools commit."; exit 1
+          fi
+          echo "Shared tools: $TOOLS_REPO at $want (job.workflow_sha $TOOLS_SHA)"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - id: swift-meta
+        name: Detect Swift toolchain version
+        run: |
+          set -euo pipefail
+          ver=$(swift --version 2>/dev/null | head -n1 || echo "swift-unknown")
+          slug=$(printf '%s\n' "$ver" | python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import swift_pure_core_gate as g; print(g.parse_swift_version(sys.stdin.read()))' "$RUNNER_TEMP/frazzled-openspec-tools/tools/ios")
+          echo "swift-version=$slug" >> "$GITHUB_OUTPUT"
+          echo "Swift: $ver ($slug)"
+
+      - name: Restore SwiftPM build cache (GitHub-hosted)
+        if: inputs.persistent-cache && runner.environment == 'github-hosted'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ inputs.package-path }}/.build
+          key: swift-pure-core-${{ runner.os }}-${{ runner.arch }}-${{ steps.swift-meta.outputs.swift-version }}-${{ hashFiles(format('{0}/Package.resolved', inputs.package-path), format('{0}/Package.swift', inputs.package-path), 'Package.resolved') }}
+          restore-keys: |
+            swift-pure-core-${{ runner.os }}-${{ runner.arch }}-${{ steps.swift-meta.outputs.swift-version }}-
+
+      - id: run
+        name: Build and test pure-core Swift package
+        env:
+          PACKAGE_PATH: ${{ inputs.package-path }}
+          FILTER: ${{ inputs.filter }}
+          INVARIANT_FILTER: ${{ inputs.invariant-filter }}
+          MAX_TEST_SECONDS: ${{ inputs.max-test-seconds }}
+          INVARIANT_MAX_SECONDS: ${{ inputs.invariant-max-seconds }}
+          STRICT_TIMING: ${{ inputs.strict-timing }}
+          PARALLEL: ${{ inputs.parallel }}
+          SWIFT_TEST_ARGS: ${{ inputs.swift-test-args }}
+          PERSISTENT_CACHE: ${{ inputs.persistent-cache }}
+          CACHE_ROOT: ${{ inputs.cache-root }}
+          CACHE_CAP_GB: ${{ inputs.cache-cap-gb }}
+        run: |
+          set -euo pipefail
+          python3 "$RUNNER_TEMP/frazzled-openspec-tools/tools/ios/swift_pure_core_gate.py" \
+            --package-path "$PACKAGE_PATH" \
+            --filter "$FILTER" \
+            --invariant-filter "$INVARIANT_FILTER" \
+            --max-test-seconds "$MAX_TEST_SECONDS" \
+            --invariant-max-seconds "$INVARIANT_MAX_SECONDS" \
+            --strict-timing "$STRICT_TIMING" \
+            --parallel "$PARALLEL" \
+            --extra-args "$SWIFT_TEST_ARGS" \
+            --persistent-cache "$PERSISTENT_CACHE" \
+            --cache-root "$CACHE_ROOT" \
+            --cache-cap-gb "$CACHE_CAP_GB"

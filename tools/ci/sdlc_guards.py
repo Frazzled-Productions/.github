@@ -1,0 +1,1136 @@
+#!/usr/bin/env python3
+"""Fast, zero-dependency programmatic SDLC guard suite.
+
+Operates strictly on added lines (+) in a pull request or push git diff so untouched legacy
+code never blocks new work. Supports:
+  - inline escape hatch: `sdlc-guard-ignore: <reason>` (or `sdlc-guard-ignore[<rule>]: <reason>`)
+  - PR body exemption for pure-core pairing: `invariant-exempt: <reason>`
+  - `--mode enforce|warn`, per-rule `--warn-rules`, and `--disable-rules`
+
+Rules:
+  1. openspec-oracle     Require a machine-verifiable oracle when changing OpenSpec proposals/tasks
+  2. display-string-key  Flag SwiftUI ForEach display-string keys and formatted Swift Charts x-values
+  3. hostile-decode      Flag Swift Dictionary(uniqueKeysWithValues:), unguarded Int(<double>),
+                         and TS/JS unguarded FormData.get() string calls
+  4. unicode-truncation  Flag TS/JS UTF-16 .slice(0, N)/.substring(0, N) on display strings
+  5. pure-core-tests     Require paired test/invariant files when editing pure-core directories
+  6. provider-agnostic   Flag hardcoded AI vendor/model names in workflows, scripts, or openspec
+
+Exit codes: 0 pass (or warn-only), 1 enforced violation(s) found, 2 CLI/git error.
+"""
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass, field
+import fnmatch
+import json
+import os
+import pathlib
+import re
+import subprocess
+import sys
+import time
+from typing import Iterable, Mapping, Sequence
+
+ALL_RULES: tuple[str, ...] = (
+    "openspec-oracle",
+    "display-string-key",
+    "hostile-decode",
+    "unicode-truncation",
+    "pure-core-tests",
+    "provider-agnostic",
+)
+
+DEFAULT_PURE_CORE_DIRS: tuple[str, ...] = (
+    "RoastEngine/Sources/",
+    "LoopYearEngine/Sources/",
+    "KoinoriMorph/Sources/",
+    "src/lib/",
+    "lib/",
+    "app/lib/",
+)
+
+DEFAULT_PROVIDER_DIRS: tuple[str, ...] = (
+    ".github/workflows/",
+    "scripts/",
+    "openspec/",
+)
+
+TS_JS_EXTENSIONS: tuple[str, ...] = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")
+
+IGNORE_RE = re.compile(r"sdlc-guard-ignore(?:\[([a-z0-9,_-]+)\])?\s*:\s*(.+)", re.I)
+INVARIANT_EXEMPT_RE = re.compile(r"invariant-exempt\s*:\s*([^\r\n]+)", re.I)
+HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
+
+OPENSPEC_CHANGE_RE = re.compile(r"^openspec/changes/([^/]+)/(proposal|tasks)\.md$")
+ORACLE_HEADING_RE = re.compile(r"^#{2,3}\s+(?:Oracle|Verification\s+Oracle|Test\s+Oracle)\b", re.I)
+ANY_HEADING_RE = re.compile(r"^#{1,6}\s+")
+TASK_CHECKBOX_RE = re.compile(r"^\s*-\s*\[[ xX]\]\s+(.+)$")
+ORACLE_TASK_MARKER_RE = re.compile(
+    r"\boracle\s*:"
+    r"|\b(?:regression|invariant|property|visual|snapshot|unit|integration|e2e|end-to-end|automated)"
+    r"\s+(?:test|tests|check|checks|suite|spec|specs|evidence|verification|guard|guards)\b"
+    r"|`(?:swift\s+test|pytest|python3?\s+-m\s+unittest|npm\s+(?:run\s+)?test|pnpm\s+test"
+    r"|vitest|jest|playwright|xcodebuild\s+test|go\s+test|cargo\s+test)\b[^`]*`"
+    r"|\b(?:test|verify|verifying|assert|regression)\b.*\b(?:test_\w+\.py|\w+(?:Tests?|Spec|Invariants?)\.swift"
+    r"|[\w.-]+\.(?:test|spec)\.[cm]?[jt]sx?)\b",
+    re.I,
+)
+
+SWIFT_DISPLAY_ID_RE = re.compile(
+    r"\bid\s*:\s*\\\.(?:name|title|label|displayName|shortName|formatted\w*)\b"
+)
+SWIFT_CHART_X_VALUE_RE = re.compile(r"\bx\s*:\s*\.value\s*\(")
+SWIFT_CHART_LABEL_PROP_RE = re.compile(
+    r"\.(?:label|displayName|formattedDate|formattedTime|formattedHour|formattedDay"
+    r"|hourLabel|dayLabel|dateLabel|timeLabel|timeString|dateString)\b"
+    r"|\b[a-zA-Z_]\w*(?:Label|Formatted|TimeString|DateString|HourString|DayString|DisplayName)\b"
+)
+
+SWIFT_UNIQUE_DICT_RE = re.compile(r"\bDictionary\s*\(\s*uniqueKeysWithValues\s*:")
+SWIFT_INT_CALL_RE = re.compile(r"(?<![A-Za-z0-9_])Int\s*\(")
+SWIFT_SAFE_INT_LABEL_RE = re.compile(r"^\s*(?:exactly|clamping|truncatingIfNeeded|bitPattern)\s*:")
+SWIFT_LITERAL_ARG_RE = re.compile(r'^\s*(?:-?\d[\d_]*(?:\.\d[\d_]*)?|"[^"]*")\s*$')
+SWIFT_FLOAT_FUNC_RE = re.compile(
+    r"\.rounded\s*\(|(?<![A-Za-z0-9_])(?:round|floor|ceil|trunc|fabs|sqrt|pow|log|sin|cos)\s*\("
+)
+SWIFT_FLOAT_TYPE_RE = re.compile(r"\b(?:Double|Float|Float32|Float64|CGFloat|TimeInterval)\s*\(")
+SWIFT_FLOAT_IDENT_RE = re.compile(
+    r"(?:^|[^A-Za-z0-9_])(?:[a-z]+)?(?:timeInterval\w*|duration|elapsed\w*|seconds|milliseconds"
+    r"|interval|timestamp|double|float|cgfloat|ratio|percent(?:age)?|progress|fraction"
+    r"|temperature|celsius|fahrenheit|latitude|longitude|altitude|distance|speed|velocity"
+    r"|weight|mass|grams|scale|zoom|opacity|alpha|width|height|offset|angle|radians|degrees"
+    r"|average|mean|median|rate)(?=$|[^A-Za-z0-9_])",
+    re.I,
+)
+SWIFT_FLOAT_CAMEL_RE = re.compile(
+    r"\b\w*(?:TimeInterval|Duration|Elapsed|Seconds|Milliseconds|Interval|Timestamp"
+    r"|Double|Float|Ratio|Percent|Progress|Fraction|Temperature|Celsius|Fahrenheit"
+    r"|Distance|Speed|Weight|Grams|Scale|Width|Height|Offset|Angle|Average|Rate)\b"
+)
+
+TS_STRING_METHODS = (
+    r"trim|trimStart|trimEnd|toLowerCase|toUpperCase|slice|substring|substr|split"
+    r"|replace|replaceAll|match|startsWith|endsWith|includes|charAt|codePointAt"
+    r"|normalize|padStart|padEnd|repeat|indexOf|lastIndexOf|localeCompare|toString|length"
+)
+TS_FORMDATA_DIRECT_RE = re.compile(
+    rf"\b\w*formdata\w*\.get\s*\([^)]*\)\s*(?:\?\.|\.)\s*(?:{TS_STRING_METHODS})\b",
+    re.I,
+)
+TS_FORMDATA_CAST_RE = re.compile(
+    r"\b\w*formdata\w*\.get\s*\([^)]*\)\s+as\s+string\b",
+    re.I,
+)
+TS_FORMDATA_ASSIGN_RE = re.compile(
+    r"\b(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*\w*formdata\w*\.get\s*\([^)]*\)",
+    re.I,
+)
+
+TS_SAFE_SLICE_RE = re.compile(r"\bArray\.from\s*\(|\[\s*\.\.\.|Intl\.Segmenter|\.segment\s*\(")
+TS_SLICE_CALL_RE = re.compile(
+    r"([A-Za-z0-9_$.()\[\]]+?)\.(slice|substring)\s*\(\s*0\s*,"
+)
+TS_TECH_RECEIVER_RE = re.compile(
+    r"(?:^|\.)(?:sha|commit|commitSha|gitSha|hash|digest|uuid|guid|iso|isoDate"
+    r"|isoString|dateIso|hex|token|id|shortId|prefix|code|slug|key|etag|checksum)$",
+    re.I,
+)
+TS_STRING_CHAIN_RE = re.compile(
+    r"\.(?:trim|trimStart|trimEnd|toLowerCase|toUpperCase|normalize|replace|replaceAll|toString)\s*\([^)]*\)$"
+)
+TS_DISPLAY_VOCAB_RE = re.compile(
+    r"(?:text|str(?:ing)?|title|name|label|caption|attribution|author|credit|bio|summary"
+    r"|excerpt|snippet|preview|desc(?:ription)?|msg|message|comment|note|body|content"
+    r"|headline|subtitle|display|prompt|quote|status|handle|username|alt|tooltip|heading"
+    r"|copy|blurb|truncat\w*|ellipsis|shorten|clampText|trimText)",
+    re.I,
+)
+TS_TRUNCATE_FN_RE = re.compile(
+    r"(?:truncat\w*|ellipsis|shorten|clampText|trimText|abbreviate|clipText)",
+    re.I,
+)
+TS_FUNC_NAME_RE = re.compile(
+    r"\b(?:function\s+([A-Za-z_$][A-Za-z0-9_$]*)|(?:const|let)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=)"
+)
+
+TEST_FILE_RE = re.compile(
+    r"(^|/)([^/]*Tests[^/]*|Test|tests?|__tests__|e2e|invariants?)/"
+    r"|(^|/)[^/]*(Tests?|Spec|Invariants?)\.swift$"
+    r"|\.(test|spec|invariant)\.[cm]?[jt]sx?$"
+    r"|(^|/)test_[^/]*\.py$|_test\.(py|go|rs)$"
+)
+DOC_EXT_RE = re.compile(r"\.(?:md|txt|rst)$", re.I)
+
+PROVIDER_ALLOW_BASENAMES = frozenset({"readme.md", "contributing.md", "changelog.md"})
+PROVIDER_ALLOW_PATH_RE = re.compile(
+    r"(?:\.schema\.(?:json|ya?ml)$|(?:^|/)schemas?/|(?:^|/)(?:ai-)?providers\.(?:json|ya?ml|toml)$)",
+    re.I,
+)
+
+
+def _decode_hex_terms(encoded: Sequence[str]) -> tuple[str, ...]:
+    """Decode built-in vendor token patterns at runtime so this file stays provider-agnostic."""
+    return tuple(bytes.fromhex(item).decode("ascii") for item in encoded)
+
+
+# Hex-encoded vendor/model token patterns (exact-word matched via non-alphanumeric boundaries).
+_ENCODED_PROVIDER_LITERALS: tuple[str, ...] = (
+    "616e7468726f706963",
+    "636c61756465",
+    "6f70656e6169",
+    "63686174677074",
+    "636f646578",
+    "67656d696e69",
+    "646565707365656b",
+    "706572706c6578697479",
+    "6d69737472616c",
+    "636f68657265",
+    "636f70696c6f74",
+    "7665727465786169",
+    "7665727465782d6169",
+)
+_ENCODED_MODEL_FAMILY_PREFIX: str = "677074"
+
+
+def _build_provider_regex() -> re.Pattern[str]:
+    terms = [re.escape(term) for term in _decode_hex_terms(_ENCODED_PROVIDER_LITERALS)]
+    prefix = bytes.fromhex(_ENCODED_MODEL_FAMILY_PREFIX).decode("ascii")
+    terms.append(rf"{re.escape(prefix)}[-_]?[345][a-z0-9.]*")
+    return re.compile(rf"(?<![a-z0-9])(?:{'|'.join(terms)})(?![a-z0-9])", re.I)
+
+
+PROVIDER_TOKEN_RE = _build_provider_regex()
+
+
+@dataclass(frozen=True)
+class FileDiff:
+    path: str
+    status: str  # 'A', 'M', 'D'
+    added_lines: tuple[tuple[int, str], ...] = ()
+    removed_lines: tuple[str, ...] = ()
+
+    @property
+    def added_by_line(self) -> dict[int, str]:
+        return dict(self.added_lines)
+
+
+@dataclass(frozen=True)
+class Finding:
+    rule: str
+    path: str
+    line: int
+    message: str
+    snippet: str = ""
+
+
+@dataclass
+class GuardConfig:
+    rules: tuple[str, ...] = ALL_RULES
+    pure_core_dirs: tuple[str, ...] = DEFAULT_PURE_CORE_DIRS
+    provider_dirs: tuple[str, ...] = DEFAULT_PROVIDER_DIRS
+    provider_allowlist: tuple[str, ...] = ()
+    pr_body: str = ""
+    repo_root: pathlib.Path | None = None
+    file_contents: Mapping[str, str] = field(default_factory=dict)
+
+
+def _unquote_git_path(raw: str) -> str:
+    if len(raw) >= 2 and raw[0] == '"' and raw[-1] == '"':
+        inner = raw[1:-1]
+        return bytes(inner, "utf-8").decode("unicode_escape")
+    return raw
+
+
+def parse_unified_diff(diff_text: str) -> list[FileDiff]:
+    """Parse a unified git diff (ideally -U0) into per-file added/removed lines."""
+    files: list[FileDiff] = []
+    cur_path: str | None = None
+    cur_status = "M"
+    added: list[tuple[int, str]] = []
+    removed: list[str] = []
+    in_header = False
+    line_no = 0
+
+    def flush() -> None:
+        if cur_path is not None:
+            files.append(
+                FileDiff(
+                    path=cur_path,
+                    status=cur_status,
+                    added_lines=tuple(added),
+                    removed_lines=tuple(removed),
+                )
+            )
+
+    for raw in diff_text.splitlines():
+        if raw.startswith("diff --git "):
+            flush()
+            cur_path = None
+            cur_status = "M"
+            added = []
+            removed = []
+            in_header = True
+            line_no = 0
+            continue
+
+        if in_header:
+            if raw.startswith("--- /dev/null"):
+                cur_status = "A"
+            elif raw.startswith("+++ "):
+                target = _unquote_git_path(raw[4:].strip())
+                if target == "/dev/null":
+                    cur_status = "D"
+                    cur_path = None
+                elif target.startswith("b/"):
+                    cur_path = target[2:]
+                else:
+                    cur_path = target
+            elif raw.startswith("@@"):
+                in_header = False
+                m = re.search(r"\+(\d+)", raw)
+                line_no = int(m.group(1)) if m else 1
+            continue
+
+        if raw.startswith("@@"):
+            m = re.search(r"\+(\d+)", raw)
+            line_no = int(m.group(1)) if m else 1
+            continue
+
+        if cur_path is None:
+            continue
+
+        if raw.startswith("+"):
+            added.append((line_no, raw[1:]))
+            line_no += 1
+        elif raw.startswith("-"):
+            removed.append(raw[1:])
+        elif raw.startswith(" "):
+            line_no += 1
+
+    flush()
+    return files
+
+
+def _line_has_valid_ignore(text: str, rule: str) -> bool:
+    m = IGNORE_RE.search(text)
+    if not m:
+        return False
+    scoped = m.group(1)
+    reason = m.group(2).strip()
+    reason = re.sub(r"(?:-->|\*/)\s*$", "", reason).strip()
+    if len(reason) < 3:
+        return False
+    if scoped:
+        allowed = {token.strip().lower() for token in scoped.split(",") if token.strip()}
+        return rule.lower() in allowed
+    return True
+
+
+def _read_file_text(path: str, config: GuardConfig) -> str | None:
+    if path in config.file_contents:
+        return config.file_contents[path]
+    if config.repo_root is not None:
+        candidate = config.repo_root / path
+        if candidate.is_file():
+            try:
+                return candidate.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                return None
+    return None
+
+
+def _is_suppressed(
+    file_diff: FileDiff,
+    line_no: int,
+    line_text: str,
+    rule: str,
+    config: GuardConfig,
+    added_map: Mapping[int, str],
+) -> bool:
+    if _line_has_valid_ignore(line_text, rule):
+        return True
+    prev_added = added_map.get(line_no - 1)
+    if prev_added is not None and _line_has_valid_ignore(prev_added, rule):
+        return True
+    if line_no > 1:
+        full_text = _read_file_text(file_diff.path, config)
+        if full_text is not None:
+            lines = full_text.splitlines()
+            if line_no - 2 < len(lines) and _line_has_valid_ignore(lines[line_no - 2], rule):
+                return True
+    return False
+
+
+def _strip_c_style_line_comment(line: str) -> str:
+    """Remove trailing // comment outside string literals."""
+    in_quote: str | None = None
+    escaped = False
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if in_quote:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == in_quote:
+                in_quote = None
+        else:
+            if ch in ('"', "'", "`"):
+                in_quote = ch
+            elif ch == "/" and i + 1 < n and line[i + 1] == "/":
+                return line[:i]
+        i += 1
+    return line
+
+
+def _is_c_comment_line(line: str) -> bool:
+    stripped = line.lstrip()
+    return stripped.startswith("//") or stripped.startswith("/*") or stripped.startswith("*")
+
+
+def _extract_balanced_parens(text: str, open_paren_index: int) -> str | None:
+    """Return substring inside balanced parentheses starting at open_paren_index."""
+    depth = 0
+    in_quote: str | None = None
+    escaped = False
+    for i in range(open_paren_index, len(text)):
+        ch = text[i]
+        if in_quote:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == in_quote:
+                in_quote = None
+            continue
+        if ch in ('"', "'"):
+            in_quote = ch
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return text[open_paren_index + 1 : i]
+    return None
+
+
+def _split_top_level_comma(args_text: str) -> list[str]:
+    parts: list[str] = []
+    depth = 0
+    in_quote: str | None = None
+    escaped = False
+    start = 0
+    for i, ch in enumerate(args_text):
+        if in_quote:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == in_quote:
+                in_quote = None
+            continue
+        if ch in ('"', "'"):
+            in_quote = ch
+        elif ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth = max(0, depth - 1)
+        elif ch == "," and depth == 0:
+            parts.append(args_text[start:i].strip())
+            start = i + 1
+    parts.append(args_text[start:].strip())
+    return parts
+
+
+def _has_oracle_marker(text: str) -> bool:
+    lines = text.splitlines()
+    for idx, line in enumerate(lines):
+        if ORACLE_HEADING_RE.match(line.strip()):
+            section_lines: list[str] = []
+            for follow in lines[idx + 1 :]:
+                if ANY_HEADING_RE.match(follow.strip()):
+                    break
+                section_lines.append(follow)
+            cleaned = HTML_COMMENT_RE.sub("", "\n".join(section_lines)).strip()
+            if cleaned:
+                return True
+        m = TASK_CHECKBOX_RE.match(line)
+        if m and ORACLE_TASK_MARKER_RE.search(m.group(1)):
+            return True
+    return False
+
+
+def _check_openspec_oracle(diffs: Sequence[FileDiff], config: GuardConfig) -> list[Finding]:
+    touched: dict[str, list[FileDiff]] = {}
+    for fd in diffs:
+        if fd.status == "D":
+            continue
+        m = OPENSPEC_CHANGE_RE.match(fd.path)
+        if not m:
+            continue
+        change_id = m.group(1)
+        if change_id == "archive":
+            continue
+        touched.setdefault(change_id, []).append(fd)
+
+    findings: list[Finding] = []
+    for change_id, group in sorted(touched.items()):
+        combined_texts: list[str] = []
+        suppressed = False
+        for kind in ("proposal.md", "tasks.md"):
+            rel_path = f"openspec/changes/{change_id}/{kind}"
+            disk_text = _read_file_text(rel_path, config)
+            if disk_text is not None:
+                text = disk_text
+            else:
+                matching = [f for f in group if f.path == rel_path]
+                text = "\n".join(t for f in matching for _, t in f.added_lines) if matching else ""
+            if not text:
+                continue
+            if any(_line_has_valid_ignore(line, "openspec-oracle") for line in text.splitlines()):
+                suppressed = True
+                break
+            combined_texts.append(text)
+
+        if suppressed:
+            continue
+        if any(_has_oracle_marker(t) for t in combined_texts):
+            continue
+
+        preferred = next((f for f in group if f.path.endswith("/proposal.md")), group[0])
+        line_no = preferred.added_lines[0][0] if preferred.added_lines else 1
+        findings.append(
+            Finding(
+                rule="openspec-oracle",
+                path=preferred.path,
+                line=line_no,
+                message=(
+                    f"OpenSpec change '{change_id}' modifies proposal/tasks without a machine-verifiable "
+                    "oracle. Add a non-empty '## Oracle' section or an explicit regression/invariant/visual "
+                    "test verification task (or '<!-- sdlc-guard-ignore: <reason> -->')."
+                ),
+            )
+        )
+    return findings
+
+
+def _is_formatted_chart_expr(expr: str) -> bool:
+    if ".formatted(" in expr or re.search(r"\.formatted\s*\(", expr):
+        return True
+    if re.search(r"\.string\s*\(\s*from\s*:", expr):
+        return True
+    if re.search(r"\bString\s*\(\s*format\s*:", expr):
+        return True
+    if re.search(r'"[^"]*\\\(', expr):
+        return True
+    if SWIFT_CHART_LABEL_PROP_RE.search(expr):
+        return True
+    return False
+
+
+def _check_display_string_key(diffs: Sequence[FileDiff], config: GuardConfig) -> list[Finding]:
+    findings: list[Finding] = []
+    for fd in diffs:
+        if fd.status == "D" or not fd.path.endswith(".swift"):
+            continue
+        added_map = fd.added_by_line
+        for line_no, raw in fd.added_lines:
+            if _is_c_comment_line(raw):
+                continue
+            if _is_suppressed(fd, line_no, raw, "display-string-key", config, added_map):
+                continue
+            code = _strip_c_style_line_comment(raw)
+            if SWIFT_DISPLAY_ID_RE.search(code):
+                findings.append(
+                    Finding(
+                        rule="display-string-key",
+                        path=fd.path,
+                        line=line_no,
+                        message=(
+                            "SwiftUI identity uses a display-string key path (for example id: \\.name, "
+                            "\\.title or \\.label), which collides on duplicate names. Use a stable "
+                            "identifier (Identifiable / id: \\.id) or add '// sdlc-guard-ignore: <reason>'."
+                        ),
+                        snippet=raw.strip(),
+                    )
+                )
+                continue
+
+            for m in SWIFT_CHART_X_VALUE_RE.finditer(code):
+                open_idx = code.find("(", m.start())
+                args_text = _extract_balanced_parens(code, open_idx) if open_idx != -1 else None
+                if not args_text:
+                    continue
+                parts = _split_top_level_comma(args_text)
+                if len(parts) >= 2 and _is_formatted_chart_expr(parts[1]):
+                    findings.append(
+                        Finding(
+                            rule="display-string-key",
+                            path=fd.path,
+                            line=line_no,
+                            message=(
+                                "Swift Charts x: .value(...) uses a formatted display string, which merges "
+                                "colliding labels and DST fall-back hours. Plot by Date or numeric index "
+                                "and format via axis labels, or add '// sdlc-guard-ignore: <reason>'."
+                            ),
+                            snippet=raw.strip(),
+                        )
+                    )
+                    break
+    return findings
+
+
+def _looks_like_unguarded_swift_double_arg(arg: str) -> bool:
+    if SWIFT_SAFE_INT_LABEL_RE.match(arg):
+        return False
+    if re.search(r",\s*radix\s*:", arg):
+        return False
+    if SWIFT_LITERAL_ARG_RE.match(arg):
+        return False
+    if SWIFT_FLOAT_FUNC_RE.search(arg):
+        return True
+    if SWIFT_FLOAT_TYPE_RE.search(arg):
+        return True
+    if re.search(r"\d+\.\d+", arg):
+        return True
+    if SWIFT_FLOAT_IDENT_RE.search(arg) or SWIFT_FLOAT_CAMEL_RE.search(arg):
+        return True
+    # Arithmetic division or multiplication on non-literals often yields Double/CGFloat.
+    if re.search(r"[*/]", arg) and re.search(r"[A-Za-z_]", arg):
+        return True
+    return False
+
+
+def _check_hostile_decode(diffs: Sequence[FileDiff], config: GuardConfig) -> list[Finding]:
+    findings: list[Finding] = []
+    for fd in diffs:
+        if fd.status == "D":
+            continue
+        added_map = fd.added_by_line
+
+        if fd.path.endswith(".swift"):
+            for line_no, raw in fd.added_lines:
+                if _is_c_comment_line(raw):
+                    continue
+                if _is_suppressed(fd, line_no, raw, "hostile-decode", config, added_map):
+                    continue
+                code = _strip_c_style_line_comment(raw)
+
+                if SWIFT_UNIQUE_DICT_RE.search(code):
+                    findings.append(
+                        Finding(
+                            rule="hostile-decode",
+                            path=fd.path,
+                            line=line_no,
+                            message=(
+                                "Dictionary(uniqueKeysWithValues:) traps on duplicate keys from external or "
+                                "decoded data. Prefer Dictionary(_:uniquingKeysWith:) or add "
+                                "'// sdlc-guard-ignore: <reason>'."
+                            ),
+                            snippet=raw.strip(),
+                        )
+                    )
+
+                prev_code = _strip_c_style_line_comment(added_map.get(line_no - 1, ""))
+                if ".isFinite" in code or ".isFinite" in prev_code:
+                    continue
+
+                for m in SWIFT_INT_CALL_RE.finditer(code):
+                    open_idx = code.find("(", m.start())
+                    arg = _extract_balanced_parens(code, open_idx) if open_idx != -1 else None
+                    if arg is not None and _looks_like_unguarded_swift_double_arg(arg):
+                        findings.append(
+                            Finding(
+                                rule="hostile-decode",
+                                path=fd.path,
+                                line=line_no,
+                                message=(
+                                    "Unguarded Int(<floating-point>) conversion can trap on NaN, infinity or "
+                                    "values outside Int.min...Int.max. Use Int(exactly:) or check .isFinite "
+                                    "and clamp first, or add '// sdlc-guard-ignore: <reason>'."
+                                ),
+                                snippet=raw.strip(),
+                            )
+                        )
+                        break
+
+        elif fd.path.endswith(TS_JS_EXTENSIONS):
+            # Track `const x = formData.get(...)` -> unguarded `x.trim()` across nearby added lines.
+            unverified_vars: dict[str, int] = {}
+            for line_no, raw in fd.added_lines:
+                if _is_c_comment_line(raw):
+                    continue
+                code = _strip_c_style_line_comment(raw)
+
+                for var_name in list(unverified_vars):
+                    if line_no - unverified_vars[var_name] > 12:
+                        del unverified_vars[var_name]
+                        continue
+                    guard_re = re.compile(
+                        rf"\btypeof\s+{re.escape(var_name)}\s*[!=]==?\s*[\"']string[\"']"
+                        rf"|\b{re.escape(var_name)}\s+instanceof\s+File\b"
+                    )
+                    if guard_re.search(code):
+                        del unverified_vars[var_name]
+
+                assign_match = TS_FORMDATA_ASSIGN_RE.search(code)
+                if assign_match:
+                    var_name = assign_match.group(1)
+                    if not re.search(rf"\btypeof\s+{re.escape(var_name)}\s*[!=]==?\s*[\"']string[\"']", code):
+                        unverified_vars[var_name] = line_no
+
+                if _is_suppressed(fd, line_no, raw, "hostile-decode", config, added_map):
+                    continue
+
+                if TS_FORMDATA_DIRECT_RE.search(code) or TS_FORMDATA_CAST_RE.search(code):
+                    findings.append(
+                        Finding(
+                            rule="hostile-decode",
+                            path=fd.path,
+                            line=line_no,
+                            message=(
+                                "Direct string method call or unsafe 'as string' cast on FormData.get(...). "
+                                "Guard with 'typeof value === \"string\"' first (FormDataEntryValue may be "
+                                "File or null), or add '// sdlc-guard-ignore: <reason>'."
+                            ),
+                            snippet=raw.strip(),
+                        )
+                    )
+                    continue
+
+                for var_name in list(unverified_vars):
+                    use_re = re.compile(
+                        rf"\b{re.escape(var_name)}\s*(?:\?\.|\.)\s*(?:{TS_STRING_METHODS})\b"
+                    )
+                    if use_re.search(code):
+                        findings.append(
+                            Finding(
+                                rule="hostile-decode",
+                                path=fd.path,
+                                line=line_no,
+                                message=(
+                                    f"String method called on FormData value '{var_name}' without a "
+                                    "'typeof === \"string\"' guard. Check typeof before calling string "
+                                    "methods, or add '// sdlc-guard-ignore: <reason>'."
+                                ),
+                                snippet=raw.strip(),
+                            )
+                        )
+                        del unverified_vars[var_name]
+                        break
+    return findings
+
+
+def _check_unicode_truncation(diffs: Sequence[FileDiff], config: GuardConfig) -> list[Finding]:
+    findings: list[Finding] = []
+    for fd in diffs:
+        if fd.status == "D" or not fd.path.endswith(TS_JS_EXTENSIONS):
+            continue
+        added_map = fd.added_by_line
+        recent_func_context: tuple[int, str] = (-100, "")
+        for line_no, raw in fd.added_lines:
+            if _is_c_comment_line(raw):
+                continue
+            code = _strip_c_style_line_comment(raw)
+
+            fn_match = TS_FUNC_NAME_RE.search(code)
+            if fn_match:
+                fn_name = fn_match.group(1) or fn_match.group(2) or ""
+                recent_func_context = (line_no, fn_name)
+
+            if TS_SAFE_SLICE_RE.search(code):
+                continue
+            if _is_suppressed(fd, line_no, raw, "unicode-truncation", config, added_map):
+                continue
+
+            for m in TS_SLICE_CALL_RE.finditer(code):
+                recv = m.group(1).strip()
+                method = m.group(2)
+                if TS_TECH_RECEIVER_RE.search(recv):
+                    continue
+
+                in_truncate_fn = (
+                    line_no - recent_func_context[0] <= 5
+                    and bool(TS_TRUNCATE_FN_RE.search(recent_func_context[1]))
+                )
+                assign_lhs = re.search(
+                    r"\b(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*$",
+                    code[: m.start()],
+                )
+                lhs_target = assign_lhs.group(1) if assign_lhs else ""
+                is_display = (
+                    method == "substring"
+                    or bool(TS_STRING_CHAIN_RE.search(recv))
+                    or bool(TS_DISPLAY_VOCAB_RE.search(recv))
+                    or bool(TS_DISPLAY_VOCAB_RE.search(lhs_target))
+                    or in_truncate_fn
+                )
+                if is_display:
+                    findings.append(
+                        Finding(
+                            rule="unicode-truncation",
+                            path=fd.path,
+                            line=line_no,
+                            message=(
+                                f"UTF-16 .{method}(0, ...) truncation on display string '{recv}' can split "
+                                "surrogate pairs or grapheme clusters. Use Array.from(str).slice(0, n), "
+                                "[...str].slice(0, n) or Intl.Segmenter, or add '// sdlc-guard-ignore: <reason>'."
+                            ),
+                            snippet=raw.strip(),
+                        )
+                    )
+                    break
+    return findings
+
+
+def _is_test_file(path: str) -> bool:
+    if path.startswith("openspec/"):
+        return False
+    return bool(TEST_FILE_RE.search(path))
+
+
+def _is_pure_core_prod_file(path: str, pure_core_dirs: Sequence[str]) -> bool:
+    if _is_test_file(path) or DOC_EXT_RE.search(path):
+        return False
+    for raw_dir in pure_core_dirs:
+        prefix = raw_dir.strip()
+        if not prefix:
+            continue
+        if not prefix.endswith("/"):
+            prefix += "/"
+        if path.startswith(prefix):
+            return True
+        # Also allow nested Swift package roots (for example Packages/RoastEngine/Sources/).
+        if "/Sources/" in prefix and f"/{prefix}" in f"/{path}":
+            return True
+    return False
+
+
+def _has_invariant_exemption(pr_body: str) -> bool:
+    cleaned = HTML_COMMENT_RE.sub("", pr_body or "")
+    for m in INVARIANT_EXEMPT_RE.finditer(cleaned):
+        if len(m.group(1).strip()) >= 5:
+            return True
+    return False
+
+
+def _check_pure_core_tests(diffs: Sequence[FileDiff], config: GuardConfig) -> list[Finding]:
+    pure_core_files: list[FileDiff] = []
+    has_test = False
+    for fd in diffs:
+        if _is_test_file(fd.path):
+            has_test = True
+        if fd.status != "D" and _is_pure_core_prod_file(fd.path, config.pure_core_dirs):
+            pure_core_files.append(fd)
+
+    if not pure_core_files or has_test:
+        return []
+    if _has_invariant_exemption(config.pr_body):
+        return []
+
+    first = pure_core_files[0]
+    line_no = first.added_lines[0][0] if first.added_lines else 1
+    listed = ", ".join(f.path for f in pure_core_files[:5])
+    if len(pure_core_files) > 5:
+        listed += f" (+{len(pure_core_files) - 5} more)"
+    return [
+        Finding(
+            rule="pure-core-tests",
+            path=first.path,
+            line=line_no,
+            message=(
+                f"Pure-core production code changed ({listed}) without a paired test or invariant file in "
+                "this PR. Add or update a test file, or include 'invariant-exempt: <reason>' in the PR body."
+            ),
+        )
+    ]
+
+
+def _is_provider_path_allowed(path: str, allowlist: Sequence[str]) -> bool:
+    basename = os.path.basename(path).lower()
+    if basename in PROVIDER_ALLOW_BASENAMES:
+        return True
+    if PROVIDER_ALLOW_PATH_RE.search(path):
+        return True
+    for pattern in allowlist:
+        glob = pattern.strip()
+        if glob and fnmatch.fnmatch(path, glob):
+            return True
+    return False
+
+
+def _check_provider_agnostic(diffs: Sequence[FileDiff], config: GuardConfig) -> list[Finding]:
+    findings: list[Finding] = []
+    prefixes = tuple(d if d.endswith("/") else f"{d}/" for d in config.provider_dirs if d.strip())
+    for fd in diffs:
+        if fd.status == "D":
+            continue
+        if not any(fd.path.startswith(prefix) for prefix in prefixes):
+            continue
+        if _is_provider_path_allowed(fd.path, config.provider_allowlist):
+            continue
+        added_map = fd.added_by_line
+        for line_no, raw in fd.added_lines:
+            if _is_suppressed(fd, line_no, raw, "provider-agnostic", config, added_map):
+                continue
+            m = PROVIDER_TOKEN_RE.search(raw)
+            if m:
+                findings.append(
+                    Finding(
+                        rule="provider-agnostic",
+                        path=fd.path,
+                        line=line_no,
+                        message=(
+                            f"Hardcoded AI vendor/model identifier '{m.group(0)}' in {fd.path}. "
+                            "Keep workflows, scripts and OpenSpec specs provider-agnostic (inject via "
+                            "configuration), move to an allow-listed schema, or add "
+                            "'sdlc-guard-ignore: <reason>'."
+                        ),
+                        snippet=raw.strip(),
+                    )
+                )
+    return findings
+
+
+RULE_HANDLERS = {
+    "openspec-oracle": _check_openspec_oracle,
+    "display-string-key": _check_display_string_key,
+    "hostile-decode": _check_hostile_decode,
+    "unicode-truncation": _check_unicode_truncation,
+    "pure-core-tests": _check_pure_core_tests,
+    "provider-agnostic": _check_provider_agnostic,
+}
+
+
+def evaluate_diff(
+    diff_text: str,
+    *,
+    rules: Sequence[str] | None = None,
+    pure_core_dirs: Sequence[str] | None = None,
+    provider_dirs: Sequence[str] | None = None,
+    provider_allowlist: Sequence[str] | None = None,
+    pr_body: str = "",
+    repo_root: pathlib.Path | None = None,
+    file_contents: Mapping[str, str] | None = None,
+) -> list[Finding]:
+    """Run selected guards against a unified diff string and return all findings."""
+    active_rules = tuple(rules) if rules is not None else ALL_RULES
+    config = GuardConfig(
+        rules=active_rules,
+        pure_core_dirs=tuple(pure_core_dirs) if pure_core_dirs is not None else DEFAULT_PURE_CORE_DIRS,
+        provider_dirs=tuple(provider_dirs) if provider_dirs is not None else DEFAULT_PROVIDER_DIRS,
+        provider_allowlist=tuple(provider_allowlist or ()),
+        pr_body=pr_body,
+        repo_root=repo_root,
+        file_contents=file_contents or {},
+    )
+    file_diffs = parse_unified_diff(diff_text)
+    findings: list[Finding] = []
+    for rule_name in active_rules:
+        handler = RULE_HANDLERS[rule_name]
+        findings.extend(handler(file_diffs, config))
+    return findings
+
+
+def _git_diff(base: str, head: str, excludes: Sequence[str], cwd: pathlib.Path) -> str:
+    cmd = [
+        "git",
+        "-c",
+        "core.quotepath=false",
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-renames",
+        "-U0",
+        base,
+        head,
+        "--",
+        ".",
+    ]
+    for pattern in excludes:
+        cleaned = pattern.strip()
+        if cleaned:
+            cmd.append(f":(exclude,glob){cleaned}")
+    proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, errors="replace")
+    if proc.returncode != 0:
+        raise RuntimeError(proc.stderr.strip() or f"git diff exited with status {proc.returncode}")
+    return proc.stdout
+
+
+def _parse_csv(value: str) -> list[str]:
+    return [item.strip() for item in value.split(",") if item.strip()]
+
+
+def _parse_lines(value: str) -> list[str]:
+    return [line.strip() for line in value.splitlines() if line.strip()]
+
+
+def _escape_annotation(text: str) -> str:
+    return text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
+def _render_summary(
+    findings: Sequence[Finding],
+    *,
+    mode: str,
+    warn_rules: set[str],
+    active_rules: Sequence[str],
+    duration_ms: float,
+) -> str:
+    lines = [
+        "### SDLC programmatic guards",
+        "",
+        f"Mode: `{mode}` | Rules: `{len(active_rules)}` | Findings: `{len(findings)}` | Duration: `{duration_ms:.1f} ms`",
+        "",
+    ]
+    if not findings:
+        lines.append("All active programmatic SDLC guards passed.")
+        return "\n".join(lines) + "\n"
+
+    lines.extend(["| Severity | Rule | Location | Message |", "|---|---|---|---|"])
+    for f in findings:
+        sev = "warning" if (mode == "warn" or f.rule in warn_rules) else "error"
+        msg = f.message.replace("|", "/")
+        lines.append(f"| {sev} | `{f.rule}` | `{f.path}:{f.line}` | {msg} |")
+    return "\n".join(lines) + "\n"
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    started = time.monotonic()
+    parser = argparse.ArgumentParser(description="Run fast programmatic SDLC diff guards.")
+    parser.add_argument("--base", help="Base git revision for diffing.")
+    parser.add_argument("--head", default="HEAD", help="Head git revision (default: HEAD).")
+    parser.add_argument("--diff-file", help="Read unified diff from a file instead of invoking git.")
+    parser.add_argument("--repo-root", default=".", help="Repository root for reading head files.")
+    parser.add_argument("--mode", choices=("enforce", "warn"), default="enforce")
+    parser.add_argument("--warn-rules", default="", help="Comma-separated rule IDs downgraded to warn.")
+    parser.add_argument("--disable-rules", default="", help="Comma-separated rule IDs to skip.")
+    parser.add_argument("--pure-core-dirs", default="", help="Newline- or comma-separated pure-core directories.")
+    parser.add_argument("--provider-allowlist", default="", help="Newline-separated globs allowed for provider-agnostic.")
+    parser.add_argument("--exclude", default="", help="Newline-separated git pathspec globs to exclude.")
+    parser.add_argument("--pr-body", default="", help="Pull request body text (for invariant-exempt).")
+    parser.add_argument("--pr-body-file", help="File containing pull request body text.")
+    parser.add_argument("--event-path", help="GitHub event JSON path (reads pull_request.body when present).")
+    parser.add_argument("--summary-file", help="Append Markdown summary table to this path.")
+    parser.add_argument("--github-output", help="Append result, findings-count, duration-ms outputs to this path.")
+    parser.add_argument("--json", action="store_true", dest="json_output", help="Print findings as JSON.")
+    args = parser.parse_args(argv)
+
+    warn_rules = set(_parse_csv(args.warn_rules))
+    disable_rules = set(_parse_csv(args.disable_rules))
+    unknown = (warn_rules | disable_rules) - set(ALL_RULES)
+    if unknown:
+        print(f"::error::Unknown rule id(s): {', '.join(sorted(unknown))}", file=sys.stderr)
+        return 2
+
+    active_rules = tuple(r for r in ALL_RULES if r not in disable_rules)
+    repo_root = pathlib.Path(args.repo_root).resolve()
+
+    pr_body = args.pr_body
+    if not pr_body and args.pr_body_file:
+        try:
+            pr_body = pathlib.Path(args.pr_body_file).read_text(encoding="utf-8")
+        except OSError as exc:
+            print(f"::error::Could not read --pr-body-file: {exc}", file=sys.stderr)
+            return 2
+    if not pr_body and args.event_path and os.path.isfile(args.event_path):
+        try:
+            event = json.loads(pathlib.Path(args.event_path).read_text(encoding="utf-8"))
+            pr_body = (event.get("pull_request") or {}).get("body") or ""
+        except (OSError, json.JSONDecodeError) as exc:
+            print(f"::warning::Could not read event payload at {args.event_path}: {exc}")
+
+    if args.diff_file:
+        try:
+            diff_text = pathlib.Path(args.diff_file).read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            print(f"::error::Could not read --diff-file: {exc}", file=sys.stderr)
+            return 2
+    elif args.base:
+        excludes = _parse_lines(args.exclude)
+        try:
+            diff_text = _git_diff(args.base, args.head, excludes, repo_root)
+        except RuntimeError as exc:
+            print(f"::error::git diff failed: {exc}", file=sys.stderr)
+            return 2
+    else:
+        print("::error::Provide either --base <rev> or --diff-file <path>.", file=sys.stderr)
+        return 2
+
+    pure_core_raw = [x for line in _parse_lines(args.pure_core_dirs) for x in _parse_csv(line)]
+    pure_core_dirs = tuple(pure_core_raw) if pure_core_raw else DEFAULT_PURE_CORE_DIRS
+    provider_allowlist = tuple(_parse_lines(args.provider_allowlist))
+
+    findings = evaluate_diff(
+        diff_text,
+        rules=active_rules,
+        pure_core_dirs=pure_core_dirs,
+        provider_allowlist=provider_allowlist,
+        pr_body=pr_body,
+        repo_root=repo_root if not args.diff_file else None,
+    )
+    duration_ms = (time.monotonic() - started) * 1000.0
+
+    enforced_failures = [f for f in findings if args.mode == "enforce" and f.rule not in warn_rules]
+    result = "fail" if enforced_failures else "pass"
+
+    if args.json_output:
+        payload = {
+            "result": result,
+            "mode": args.mode,
+            "duration_ms": round(duration_ms, 2),
+            "findings": [
+                {
+                    "rule": f.rule,
+                    "severity": "warning" if (args.mode == "warn" or f.rule in warn_rules) else "error",
+                    "path": f.path,
+                    "line": f.line,
+                    "message": f.message,
+                }
+                for f in findings
+            ],
+        }
+        print(json.dumps(payload, indent=2))
+    else:
+        for f in findings:
+            level = "warning" if (args.mode == "warn" or f.rule in warn_rules) else "error"
+            msg = _escape_annotation(f"[{f.rule}] {f.message}")
+            print(f"::{level} file={f.path},line={f.line}::{msg}")
+        if not findings:
+            print(f"SDLC programmatic guards: PASSED ({len(active_rules)} rules in {duration_ms:.1f} ms).")
+        elif not enforced_failures:
+            print(
+                f"SDLC programmatic guards: PASSED with {len(findings)} warning(s) "
+                f"({duration_ms:.1f} ms)."
+            )
+        else:
+            print(
+                f"SDLC programmatic guards: FAILED with {len(enforced_failures)} error(s) "
+                f"and {len(findings) - len(enforced_failures)} warning(s) ({duration_ms:.1f} ms)."
+            )
+
+    if args.summary_file:
+        summary = _render_summary(
+            findings,
+            mode=args.mode,
+            warn_rules=warn_rules,
+            active_rules=active_rules,
+            duration_ms=duration_ms,
+        )
+        with open(args.summary_file, "a", encoding="utf-8") as fh:
+            fh.write(summary)
+
+    if args.github_output:
+        with open(args.github_output, "a", encoding="utf-8") as fh:
+            fh.write(f"result={result}\n")
+            fh.write(f"findings-count={len(findings)}\n")
+            fh.write(f"duration-ms={duration_ms:.1f}\n")
+
+    return 1 if enforced_failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

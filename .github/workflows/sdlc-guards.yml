@@ -1,0 +1,187 @@
+name: SDLC programmatic guards (reusable)
+
+# Fast (<5 seconds), zero-dependency programmatic SDLC diff guards run on every PR or push.
+# Strictly diff-scoped (added lines only), so untouched legacy code never blocks new work.
+# Logic and tests: tools/ci/sdlc_guards.py and tools/ci/test_sdlc_guards.py, fetched from this
+# repository at the commit this workflow runs from (job.workflow_sha).
+#
+# Six guards:
+#   1. openspec-oracle     Require a machine-verifiable oracle when changing OpenSpec proposal/tasks
+#   2. display-string-key  Flag SwiftUI display-string id key paths and formatted Swift Charts x-values
+#   3. hostile-decode      Flag Swift Dictionary(uniqueKeysWithValues:), unguarded Int(<double>),
+#                          and TS/JS unguarded FormData.get() string method calls
+#   4. unicode-truncation  Flag TS/JS UTF-16 .slice(0, N) / .substring(0, N) on display strings
+#   5. pure-core-tests     Require paired test/invariant files when editing pure-core directories
+#   6. provider-agnostic   Flag hardcoded AI vendor/model names in workflows, scripts or openspec
+#
+# Escape hatches:
+#   - Inline (same line or line above): `sdlc-guard-ignore: <reason>`
+#     or scoped to one rule: `sdlc-guard-ignore[<rule-id>]: <reason>`
+#   - PR body exemption for pure-core pairing: `invariant-exempt: <reason>`
+#
+# The job has no `if:`: a skipped job counts as passing a required check.
+#
+# Consumer (thin caller in the repo's .github/workflows/sdlc-guards.yml):
+#
+#   name: SDLC guards
+#   on:
+#     pull_request:
+#       types: [opened, edited, synchronize, reopened]
+#   permissions:
+#     contents: read
+#   jobs:
+#     guards:
+#       uses: Frazzled-Productions/.github/.github/workflows/sdlc-guards.yml@v1
+#       with:
+#         mode: enforce
+#
+# Include `edited` on `pull_request` so adding `invariant-exempt: <reason>` to the PR body
+# re-runs the check. See docs/sdlc-guards.md for the full reference and rollout guide.
+
+on:
+  workflow_call:
+    inputs:
+      mode:
+        description: Global enforcement mode, either 'enforce' (fail on findings) or 'warn' (annotations only).
+        type: string
+        default: enforce
+      warn-rules:
+        description: Comma-separated rule IDs to report as warnings even when mode is 'enforce'.
+        type: string
+        default: ''
+      disable-rules:
+        description: Comma-separated rule IDs to skip for this repository.
+        type: string
+        default: ''
+      pure-core-dirs:
+        description: Optional newline- or comma-separated pure-core directories (overrides defaults when set).
+        type: string
+        default: ''
+      provider-allowlist:
+        description: Optional newline-separated path globs exempt from the provider-agnostic guard.
+        type: string
+        default: ''
+      exclude:
+        description: Optional newline-separated git pathspec globs excluded from diff scanning.
+        type: string
+        default: ''
+      runs-on:
+        description: Runner labels as a JSON array or JSON string, or one raw label. Empty means vars.LIGHT_RUNNER, else ubuntu-latest.
+        type: string
+        default: ''
+      job-name:
+        description: Display name for this job (useful when matching a required status check name).
+        type: string
+        default: SDLC programmatic guards
+      timeout-minutes:
+        description: Job timeout in minutes.
+        type: number
+        default: 5
+    outputs:
+      result:
+        description: Outcome of the guard run ('pass' or 'fail').
+        value: ${{ jobs.sdlc-guards.outputs.result }}
+      findings-count:
+        description: Total number of findings emitted across active rules.
+        value: ${{ jobs.sdlc-guards.outputs.findings-count }}
+      duration-ms:
+        description: Wall-clock runtime of tools/ci/sdlc_guards.py in milliseconds.
+        value: ${{ jobs.sdlc-guards.outputs.duration-ms }}
+
+permissions:
+  contents: read
+
+jobs:
+  sdlc-guards:
+    name: ${{ inputs.job-name }}
+    runs-on: ${{ inputs.runs-on == '' && fromJSON(vars.LIGHT_RUNNER || '"ubuntu-latest"') || (startsWith(inputs.runs-on, '[') || startsWith(inputs.runs-on, '"')) && fromJSON(inputs.runs-on) || inputs.runs-on }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    outputs:
+      result: ${{ steps.guards.outputs.result }}
+      findings-count: ${{ steps.guards.outputs.findings-count }}
+      duration-ms: ${{ steps.guards.outputs.duration-ms }}
+    steps:
+      - name: Fetch the shared SDLC tools at this workflow's commit
+        env:
+          # job.workflow_repository and job.workflow_sha name this reusable workflow's own repository and
+          # commit. Read through toJSON(job) because actionlint 1.7.12 does not know those fields yet.
+          JOB_CONTEXT: ${{ toJSON(job) }}
+        run: |
+          set -euo pipefail
+          TOOLS_REPO=$(python3 -c 'import json, os; print(json.loads(os.environ["JOB_CONTEXT"]).get("workflow_repository") or "")')
+          TOOLS_SHA=$(python3 -c 'import json, os; print(json.loads(os.environ["JOB_CONTEXT"]).get("workflow_sha") or "")')
+          [[ "$TOOLS_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { echo "::error::job.workflow_repository is '$TOOLS_REPO', not owner/repo."; exit 1; }
+          [[ "$TOOLS_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::job.workflow_sha is '$TOOLS_SHA', not a SHA."; exit 1; }
+          tools="$RUNNER_TEMP/frazzled-sdlc-tools"
+          rm -rf "$tools" && git init -q "$tools"
+          git -C "$tools" fetch -q --depth 1 "$GITHUB_SERVER_URL/$TOOLS_REPO" "$TOOLS_SHA"
+          git -C "$tools" checkout -q --detach FETCH_HEAD
+          want=$(git -C "$tools" rev-parse --verify --quiet "$TOOLS_SHA^{commit}") || { echo "::error::$TOOLS_SHA does not name a commit."; exit 1; }
+          if [ "$(git -C "$tools" rev-parse "FETCH_HEAD^{commit}")" != "$want" ] || [ "$(git -C "$tools" rev-parse HEAD)" != "$want" ]; then
+            echo "::error::Fetched the wrong tools commit."; exit 1
+          fi
+          echo "Shared SDLC tools: $TOOLS_REPO at $want (job.workflow_sha $TOOLS_SHA)"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Run programmatic SDLC guards
+        id: guards
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.event.after }}
+          MODE: ${{ inputs.mode }}
+          WARN_RULES: ${{ inputs.warn-rules }}
+          DISABLE_RULES: ${{ inputs.disable-rules }}
+          PURE_CORE_DIRS: ${{ inputs.pure-core-dirs }}
+          PROVIDER_ALLOWLIST: ${{ inputs.provider-allowlist }}
+          EXCLUDE: ${{ inputs.exclude }}
+        run: |
+          set -euo pipefail
+          case "$MODE" in
+            enforce|warn) ;;
+            *) echo "::error::Invalid mode '$MODE' (expected 'enforce' or 'warn')."; exit 1 ;;
+          esac
+
+          if [ "$EVENT_NAME" = "pull_request" ] || [ "$EVENT_NAME" = "pull_request_target" ]; then
+            base=$(git merge-base "$PR_BASE" "$PR_HEAD")
+            head="$PR_HEAD"
+          elif [ "$EVENT_NAME" = "push" ]; then
+            base="$PUSH_BEFORE"
+            head="$PUSH_AFTER"
+            if [ -z "$base" ] || [[ "$base" =~ ^0+$ ]]; then
+              echo "New branch push: nothing to diff against, skipping."
+              {
+                echo "result=pass"
+                echo "findings-count=0"
+                echo "duration-ms=0.0"
+              } >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          else
+            echo "Event '$EVENT_NAME' has no PR or push diff range, skipping."
+            {
+              echo "result=pass"
+              echo "findings-count=0"
+              echo "duration-ms=0.0"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          python3 "$RUNNER_TEMP/frazzled-sdlc-tools/tools/ci/sdlc_guards.py" \
+            --base "$base" \
+            --head "$head" \
+            --mode "$MODE" \
+            --warn-rules "$WARN_RULES" \
+            --disable-rules "$DISABLE_RULES" \
+            --pure-core-dirs "$PURE_CORE_DIRS" \
+            --provider-allowlist "$PROVIDER_ALLOWLIST" \
+            --exclude "$EXCLUDE" \
+            --event-path "$GITHUB_EVENT_PATH" \
+            --summary-file "$GITHUB_STEP_SUMMARY" \
+            --github-output "$GITHUB_OUTPUT"

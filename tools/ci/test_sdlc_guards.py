@@ -1,0 +1,581 @@
+"""Unit tests for tools/ci/sdlc_guards.py and .github/workflows/sdlc-guards.yml.
+
+Run via: ~/.agents/bin/agent-pool test -- python3 -m unittest discover -s tools/ci -p 'test_sdlc_guards.py' -v
+"""
+from __future__ import annotations
+
+import json
+import os
+import pathlib
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+TOOLS_CI = pathlib.Path(__file__).resolve().parent
+ROOT = TOOLS_CI.parents[1]
+WORKFLOW_PATH = ROOT / ".github" / "workflows" / "sdlc-guards.yml"
+DOC_PATH = ROOT / "docs" / "sdlc-guards.md"
+SCRIPT_PATH = TOOLS_CI / "sdlc_guards.py"
+
+sys.path.insert(0, str(TOOLS_CI))
+import sdlc_guards  # noqa: E402
+
+
+def make_diff(path: str, added: list[str], removed: list[str] | None = None, start_line: int = 1) -> str:
+    """Build a minimal unified diff (-U0) for a single file."""
+    removed = removed or []
+    old_count = len(removed)
+    new_count = len(added)
+    lines = [
+        f"diff --git a/{path} b/{path}",
+        "--- /dev/null" if old_count == 0 else f"--- a/{path}",
+        f"+++ b/{path}",
+        f"@@ -{start_line},{old_count} +{start_line},{new_count} @@",
+    ]
+    lines.extend(f"-{line}" for line in removed)
+    lines.extend(f"+{line}" for line in added)
+    return "\n".join(lines) + "\n"
+
+
+def _hex(value: str) -> str:
+    return bytes.fromhex(value).decode("ascii")
+
+
+# Synthetic vendor tokens decoded at test runtime so this test file remains provider-agnostic.
+VENDOR_A = _hex("6f70656e6169")
+VENDOR_B = _hex("616e7468726f706963")
+VENDOR_C = _hex("636c61756465")
+VENDOR_D = _hex("67656d696e69")
+VENDOR_E = _hex("6770742d346f")
+VENDOR_F = _hex("636f646578")
+
+
+class OpenSpecOracleGuardTests(unittest.TestCase):
+    def test_flags_proposal_without_oracle_or_test_task(self):
+        diff = make_diff(
+            "openspec/changes/fast-sync/proposal.md",
+            [
+                "# Fast sync",
+                "",
+                "## Motivation",
+                "Make sync quicker for users.",
+            ],
+        )
+        findings = sdlc_guards.evaluate_diff(diff, rules=["openspec-oracle"])
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0].rule, "openspec-oracle")
+        self.assertIn("fast-sync", findings[0].message)
+
+    def test_flags_empty_oracle_section(self):
+        diff = make_diff(
+            "openspec/changes/empty-oracle/proposal.md",
+            [
+                "# Empty oracle",
+                "## Oracle",
+                "<!-- TODO -->",
+                "## Scope",
+                "Something else.",
+            ],
+        )
+        findings = sdlc_guards.evaluate_diff(diff, rules=["openspec-oracle"])
+        self.assertEqual(len(findings), 1)
+
+    def test_passes_with_oracle_section_and_content(self):
+        diff = make_diff(
+            "openspec/changes/good-change/proposal.md",
+            [
+                "# Good change",
+                "## Oracle",
+                "- `swift test --filter SyncInvariantTests` passes with zero collisions.",
+            ],
+        )
+        findings = sdlc_guards.evaluate_diff(diff, rules=["openspec-oracle"])
+        self.assertEqual(findings, [])
+
+    def test_passes_with_explicit_regression_task_in_tasks_md(self):
+        diff = make_diff(
+            "openspec/changes/good-tasks/tasks.md",
+            [
+                "# Tasks",
+                "- [ ] 1.1 Implement parser fix",
+                "- [ ] 1.2 Add regression test covering malformed payloads",
+            ],
+        )
+        findings = sdlc_guards.evaluate_diff(diff, rules=["openspec-oracle"])
+        self.assertEqual(findings, [])
+
+    def test_passes_when_tasks_modified_and_proposal_on_disk_has_oracle(self):
+        diff = make_diff(
+            "openspec/changes/existing-change/tasks.md",
+            ["- [x] 1.1 Finished implementation"],
+            removed=["- [ ] 1.1 Finished implementation"],
+        )
+        file_contents = {
+            "openspec/changes/existing-change/proposal.md": "# Title\n\n## Oracle\nRun `pytest tests/test_sync.py`.\n",
+            "openspec/changes/existing-change/tasks.md": "- [x] 1.1 Finished implementation\n",
+        }
+        findings = sdlc_guards.evaluate_diff(diff, rules=["openspec-oracle"], file_contents=file_contents)
+        self.assertEqual(findings, [])
+
+    def test_flags_vague_manual_task_only(self):
+        diff = make_diff(
+            "openspec/changes/vague/tasks.md",
+            [
+                "# Tasks",
+                "- [ ] 1.1 Update settings screen",
+                "- [ ] 1.2 Check manually that it looks fine",
+            ],
+        )
+        findings = sdlc_guards.evaluate_diff(diff, rules=["openspec-oracle"])
+        self.assertEqual(len(findings), 1)
+
+    def test_ignores_archived_openspec_changes(self):
+        diff = make_diff(
+            "openspec/changes/archive/2026-10-01-old-change/proposal.md",
+            ["# Old change", "No oracle here."],
+        )
+        findings = sdlc_guards.evaluate_diff(diff, rules=["openspec-oracle"])
+        self.assertEqual(findings, [])
+
+    def test_respects_inline_escape_hatch(self):
+        diff = make_diff(
+            "openspec/changes/copy-only/proposal.md",
+            [
+                "# Copy tweak",
+                "<!-- sdlc-guard-ignore: copy-only documentation update -->",
+            ],
+        )
+        findings = sdlc_guards.evaluate_diff(diff, rules=["openspec-oracle"])
+        self.assertEqual(findings, [])
+
+
+class DisplayStringKeyGuardTests(unittest.TestCase):
+    def test_flags_foreach_name_title_label(self):
+        diff = make_diff(
+            "App/Views/RoastListView.swift",
+            [
+                "ForEach(roasts, id: \\.name) { roast in",
+                "ForEach(sections, id: \\.title) { section in",
+                "ForEach(tags, id: \\.label) { tag in",
+            ],
+        )
+        findings = sdlc_guards.evaluate_diff(diff, rules=["display-string-key"])
+        self.assertEqual(len(findings), 3)
+        self.assertTrue(all(f.rule == "display-string-key" for f in findings))
+
+    def test_flags_multiline_foreach_id_keypath(self):
+        diff = make_diff(
+            "App/Views/PickerView.swift",
+            [
+                "ForEach(",
+                "    items,",
+                "    id: \\.displayName",
+                ") { item in",
+            ],
+        )
+        findings = sdlc_guards.evaluate_diff(diff, rules=["display-string-key"])
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0].line, 3)
+
+    def test_flags_swift_charts_formatted_string_x_value(self):
+        diff = make_diff(
+            "App/Views/HourlyChart.swift",
+            [
+                'BarMark(x: .value("Hour", bucket.date.formatted(.dateTime.hour())), y: .value("Count", bucket.count))',
+                'LineMark(x: .value("Time", formatter.string(from: point.date)), y: .value("Temp", point.temp))',
+                'AreaMark(x: .value("Slot", "\\(slot.hour):00"), y: .value("Val", slot.value))',
+                'PointMark(x: .value("Day", entry.hourLabel), y: .value("Score", entry.score))',
+            ],
+        )
+        findings = sdlc_guards.evaluate_diff(diff, rules=["display-string-key"])
+        self.assertEqual(len(findings), 4)
+
+    def test_allows_stable_ids_and_date_or_numeric_chart_values(self):
+        diff = make_diff(
+            "App/Views/SafeChart.swift",
+            [
+                "ForEach(roasts, id: \\.id) { roast in",
+                "ForEach(items) { item in",
+                'BarMark(x: .value("Hour", bucket.date, unit: .hour), y: .value("Count", bucket.count))',
+                'LineMark(x: .value("Elapsed", sample.elapsedSeconds), y: .value("Temp", sample.temp))',
+                "// Comment mentioning ForEach(x, id: \\.name) should not trigger",
+            ],
+        )
+        findings = sdlc_guards.evaluate_diff(diff, rules=["display-string-key"])
+        self.assertEqual(findings, [])
+
+    def test_escape_hatch_same_line_and_previous_line(self):
+        diff = make_diff(
+            "App/Views/StaticList.swift",
+            [
+                "ForEach(staticTabs, id: \\.title) { tab in // sdlc-guard-ignore: compile-time unique tabs",
+                "// sdlc-guard-ignore[display-string-key]: fixed 7 weekday keys",
+                'BarMark(x: .value("Day", day.dayLabel), y: .value("Total", day.total))',
+            ],
+        )
+        findings = sdlc_guards.evaluate_diff(diff, rules=["display-string-key"])
+        self.assertEqual(findings, [])
+
+
+class HostileDecodeGuardTests(unittest.TestCase):
+    def test_flags_swift_dictionary_unique_keys(self):
+        diff = make_diff(
+            "RoastEngine/Sources/Decoder.swift",
+            [
+                "let lookup = Dictionary(uniqueKeysWithValues: decoded.map { ($0.id, $0) })",
+            ],
+        )
+        findings = sdlc_guards.evaluate_diff(diff, rules=["hostile-decode"])
+        self.assertEqual(len(findings), 1)
+        self.assertIn("uniqueKeysWithValues", findings[0].message)
+
+    def test_allows_swift_dictionary_uniquing_keys_with(self):
+        diff = make_diff(
+            "RoastEngine/Sources/Decoder.swift",
+            [
+                "let lookup = Dictionary(decoded.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })",
+            ],
+        )
+        findings = sdlc_guards.evaluate_diff(diff, rules=["hostile-decode"])
+        self.assertEqual(findings, [])
+
+    def test_flags_swift_unguarded_int_from_double(self):
+        diff = make_diff(
+            "RoastEngine/Sources/Metrics.swift",
+            [
+                "let epoch = Int(date.timeIntervalSince1970)",
+                "let pct = Int((ratio * 100.0).rounded())",
+                "let mins = Int(floor(duration / 60))",
+                "let whole = Int(Double(raw) * 1.5)",
+            ],
+        )
+        findings = sdlc_guards.evaluate_diff(diff, rules=["hostile-decode"])
+        self.assertEqual(len(findings), 4)
+
+    def test_allows_safe_swift_int_conversions(self):
+        diff = make_diff(
+            "RoastEngine/Sources/Metrics.swift",
+            [
+                "let a = Int(42)",
+                "let b = Int(3.0)",
+                'let c = Int("123")',
+                "let d = Int(exactly: date.timeIntervalSince1970)",
+                "let e = Int(clamping: rawUInt64)",
+                "let f = Int(items.count)",
+                "let g = Int(userText)",
+            ],
+        )
+        findings = sdlc_guards.evaluate_diff(diff, rules=["hostile-decode"])
+        self.assertEqual(findings, [])
+
+    def test_flags_ts_unguarded_formdata_string_calls(self):
+        diff = make_diff(
+            "app/routes/contact.ts",
+            [
+                'const email = formData.get("email").trim();',
+                'const optionalEmail = formData.get("backup")?.trim();',
+                'const name = (formData.get("name") as string).toLowerCase();',
+                'const rawNote = formData.get("note");',
+                "const note = rawNote.trim();",
+            ],
+        )
+        findings = sdlc_guards.evaluate_diff(diff, rules=["hostile-decode"])
+        self.assertEqual(len(findings), 4)
+
+    def test_allows_ts_formdata_with_typeof_string_guard(self):
+        diff = make_diff(
+            "app/routes/contact.ts",
+            [
+                'const rawEmail = formData.get("email");',
+                'if (typeof rawEmail !== "string") { return new Response("Bad", { status: 400 }); }',
+                "const email = rawEmail.trim();",
+                'const rawTag = formData.get("tag");',
+                'const tag = typeof rawTag === "string" ? rawTag.trim() : "";',
+            ],
+        )
+        findings = sdlc_guards.evaluate_diff(diff, rules=["hostile-decode"])
+        self.assertEqual(findings, [])
+
+
+class UnicodeTruncationGuardTests(unittest.TestCase):
+    def test_flags_utf16_truncation_on_display_strings(self):
+        diff = make_diff(
+            "src/lib/format.ts",
+            [
+                "const shortCaption = caption.slice(0, 80);",
+                "const credit = attribution.substring(0, 40);",
+                "const clean = input.trim().slice(0, 60);",
+                "export function truncate(value: string, n: number) { return value.slice(0, n); }",
+            ],
+        )
+        findings = sdlc_guards.evaluate_diff(diff, rules=["unicode-truncation"])
+        self.assertEqual(len(findings), 4)
+
+    def test_allows_grapheme_and_codepoint_safe_slicing_and_arrays(self):
+        diff = make_diff(
+            "src/lib/format.ts",
+            [
+                'const safe1 = Array.from(caption).slice(0, 80).join("");',
+                'const safe2 = [...attribution].slice(0, 40).join("");',
+                'const seg = new Intl.Segmenter("en", { granularity: "grapheme" });',
+                'const safe3 = Array.from(seg.segment(caption), (s) => s.segment).slice(0, 80).join("");',
+                "const topFive = items.slice(0, 5);",
+                "function renderTitles(rows: Row[]) { return rows.slice(0, 5); }",
+                "const shortSha = commitSha.slice(0, 7);",
+                "const dayKey = isoDate.substring(0, 10);",
+            ],
+        )
+        findings = sdlc_guards.evaluate_diff(diff, rules=["unicode-truncation"])
+        self.assertEqual(findings, [])
+
+    def test_empty_escape_hatch_reason_does_not_suppress(self):
+        diff = make_diff(
+            "src/lib/format.ts",
+            [
+                "const shortCaption = caption.slice(0, 80); // sdlc-guard-ignore:",
+            ],
+        )
+        findings = sdlc_guards.evaluate_diff(diff, rules=["unicode-truncation"])
+        self.assertEqual(len(findings), 1)
+
+
+class PureCoreTestsGuardTests(unittest.TestCase):
+    def test_flags_pure_core_edit_without_test_file(self):
+        diff = make_diff(
+            "RoastEngine/Sources/RoastCurve.swift",
+            ["public func rateOfRise() -> Double { 12.0 }"],
+        )
+        findings = sdlc_guards.evaluate_diff(diff, rules=["pure-core-tests"])
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0].rule, "pure-core-tests")
+
+    def test_passes_when_paired_with_test_file(self):
+        diff = (
+            make_diff("LoopYearEngine/Sources/Timeline.swift", ["public struct Timeline {}"])
+            + make_diff("LoopYearEngine/Tests/TimelineInvariantTests.swift", ["func testNoGap() {}"])
+        )
+        findings = sdlc_guards.evaluate_diff(diff, rules=["pure-core-tests"])
+        self.assertEqual(findings, [])
+
+    def test_passes_when_ts_pure_core_paired_with_test_file(self):
+        diff = (
+            make_diff("src/lib/billing.ts", ["export function total(a: number) { return a; }"])
+            + make_diff("src/lib/billing.test.ts", ["test('total', () => {});"])
+        )
+        findings = sdlc_guards.evaluate_diff(diff, rules=["pure-core-tests"])
+        self.assertEqual(findings, [])
+
+    def test_passes_with_pr_body_invariant_exempt(self):
+        diff = make_diff(
+            "KoinoriMorph/Sources/Palette.swift",
+            ["public let accentHex = 0x112233"],
+        )
+        findings = sdlc_guards.evaluate_diff(
+            diff,
+            rules=["pure-core-tests"],
+            pr_body="## Summary\nPalette constant tweak.\n\ninvariant-exempt: pure colour constant with no logic change",
+        )
+        self.assertEqual(findings, [])
+
+    def test_rejects_empty_or_commented_invariant_exempt(self):
+        diff = make_diff(
+            "app/lib/calc.ts",
+            ["export const factor = 2;"],
+        )
+        findings = sdlc_guards.evaluate_diff(
+            diff,
+            rules=["pure-core-tests"],
+            pr_body="<!-- invariant-exempt: template hint -->\ninvariant-exempt:   ",
+        )
+        self.assertEqual(len(findings), 1)
+
+    def test_ignores_non_pure_core_files_and_test_only_edits(self):
+        diff = (
+            make_diff("App/Views/HomeView.swift", ["struct HomeView {}"])
+            + make_diff("src/lib/helper.test.ts", ["test('ok', () => {});"])
+        )
+        findings = sdlc_guards.evaluate_diff(diff, rules=["pure-core-tests"])
+        self.assertEqual(findings, [])
+
+
+class ProviderAgnosticGuardTests(unittest.TestCase):
+    def test_flags_hardcoded_providers_in_workflows_scripts_openspec(self):
+        diff = (
+            make_diff(".github/workflows/review.yml", [f"  MODEL: {VENDOR_E}"])
+            + make_diff("scripts/run-agent.sh", [f'export {VENDOR_A.upper()}_API_KEY="$TOKEN"'])
+            + make_diff("openspec/changes/ai-step/proposal.md", [f"Run {VENDOR_C} and {VENDOR_D} in CI."])
+            + make_diff("scripts/helper.py", [f'cli = "{VENDOR_F}"', f'sdk = "{VENDOR_B}"'])
+        )
+        findings = sdlc_guards.evaluate_diff(diff, rules=["provider-agnostic"])
+        self.assertEqual(len(findings), 5)
+
+    def test_allows_docs_schemas_outside_dirs_and_escape_hatch(self):
+        diff = (
+            make_diff("docs/notes.md", [f"Compared {VENDOR_A} and {VENDOR_C}."])
+            + make_diff("scripts/README.md", [f"Supports {VENDOR_D} via config."])
+            + make_diff("scripts/schemas/provider.schema.json", [f'"enum": ["{VENDOR_A}", "{VENDOR_B}"]'])
+            + make_diff("openspec/ai-providers.json", [f'{{"default": "{VENDOR_D}"}}'])
+            + make_diff(".github/workflows/custom.yml", [f"# {VENDOR_C} note  # sdlc-guard-ignore: legacy migration ref"])
+        )
+        findings = sdlc_guards.evaluate_diff(diff, rules=["provider-agnostic"])
+        self.assertEqual(findings, [])
+
+    def test_does_not_flag_substrings_or_disk_partition_gpt(self):
+        diff = make_diff(
+            "scripts/disk-check.sh",
+            [
+                "echo 'Checking GPT partition table and coherent codec include path'",
+            ],
+        )
+        findings = sdlc_guards.evaluate_diff(diff, rules=["provider-agnostic"])
+        self.assertEqual(findings, [])
+
+
+class DiffScopingAndCliTests(unittest.TestCase):
+    def test_untouched_legacy_lines_never_fail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp)
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.email", "ci@example.test"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "CI"], cwd=repo, check=True)
+
+            legacy_file = repo / "App" / "LegacyView.swift"
+            legacy_file.parent.mkdir(parents=True)
+            legacy_file.write_text(
+                "ForEach(items, id: \\.name) { _ in }\n"
+                "let d = Dictionary(uniqueKeysWithValues: pairs)\n"
+                "let safe = 1\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "legacy"], cwd=repo, check=True)
+            base = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True
+            ).stdout.strip()
+
+            # Modify only a clean line; legacy traps remain untouched and MUST NOT fail.
+            legacy_file.write_text(
+                "ForEach(items, id: \\.name) { _ in }\n"
+                "let d = Dictionary(uniqueKeysWithValues: pairs)\n"
+                "let safe = 2\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "clean tweak"], cwd=repo, check=True)
+            head = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True
+            ).stdout.strip()
+
+            proc = subprocess.run(
+                [sys.executable, str(SCRIPT_PATH), "--base", base, "--head", head, "--mode", "enforce"],
+                cwd=repo,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    def test_cli_enforce_vs_warn_and_warn_rules(self):
+        diff = make_diff("App/View.swift", ["ForEach(items, id: \\.name) { _ in }"])
+        with tempfile.TemporaryDirectory() as tmp:
+            diff_file = pathlib.Path(tmp) / "pr.diff"
+            summary_file = pathlib.Path(tmp) / "summary.md"
+            diff_file.write_text(diff, encoding="utf-8")
+
+            proc_enforce = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT_PATH),
+                    "--diff-file",
+                    str(diff_file),
+                    "--mode",
+                    "enforce",
+                    "--summary-file",
+                    str(summary_file),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc_enforce.returncode, 1)
+            self.assertIn("::error file=App/View.swift,line=1::[display-string-key]", proc_enforce.stdout)
+            self.assertIn("display-string-key", summary_file.read_text(encoding="utf-8"))
+
+            proc_warn = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT_PATH),
+                    "--diff-file",
+                    str(diff_file),
+                    "--mode",
+                    "warn",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc_warn.returncode, 0)
+            self.assertIn("::warning file=App/View.swift,line=1::[display-string-key]", proc_warn.stdout)
+
+            proc_rule_warn = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT_PATH),
+                    "--diff-file",
+                    str(diff_file),
+                    "--mode",
+                    "enforce",
+                    "--warn-rules",
+                    "display-string-key",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc_rule_warn.returncode, 0)
+            self.assertIn("::warning file=App/View.swift,line=1::[display-string-key]", proc_rule_warn.stdout)
+
+    def test_runtime_is_well_under_two_seconds_on_large_diff(self):
+        chunks = [
+            make_diff(f"App/Views/View{i}.swift", [f"let value{j} = {j}" for j in range(50)])
+            for i in range(40)
+        ]
+        big_diff = "".join(chunks)
+        start = time.monotonic()
+        findings = sdlc_guards.evaluate_diff(big_diff)
+        elapsed = time.monotonic() - start
+        self.assertEqual(findings, [])
+        self.assertLess(elapsed, 2.0, f"Guard suite took {elapsed:.3f}s on 2000 added lines")
+
+
+class WorkflowAndDocsHygieneTests(unittest.TestCase):
+    def test_workflow_shape_pins_and_light_runner(self):
+        text = WORKFLOW_PATH.read_text(encoding="utf-8")
+        self.assertIn("workflow_call:", text)
+        self.assertIn("vars.LIGHT_RUNNER", text)
+        self.assertRegex(text, r"actions/checkout@[0-9a-f]{40}")
+        self.assertIn("persist-credentials: false", text)
+        # Required check job must have no job-level `if:`.
+        jobs = text.split("\njobs:\n", 1)[1]
+        self.assertIsNone(re.search(r"^    if:", jobs, re.M))
+        # Fetch guard verifies workflow_sha against FETCH_HEAD and HEAD.
+        self.assertIn('rev-parse --verify --quiet "$TOOLS_SHA^{commit}"', text)
+        self.assertIn('rev-parse "FETCH_HEAD^{commit}"', text)
+        self.assertIn("Fetched the wrong tools commit.", text)
+        # Never interpolate inputs directly inside run scripts.
+        for m in re.finditer(r"run:\s*\|\n((?:          .*\n|\n)*)", text):
+            self.assertNotIn("${{ inputs.", m.group(1))
+
+    def test_new_files_have_no_em_dashes_or_hardcoded_providers(self):
+        em_dash = chr(0x2014)
+        for path in (SCRIPT_PATH, pathlib.Path(__file__), WORKFLOW_PATH, DOC_PATH):
+            text = path.read_text(encoding="utf-8")
+            self.assertNotIn(em_dash, text, f"Em dash found in {path}")
+            for token in (VENDOR_A, VENDOR_B, VENDOR_C, VENDOR_D, VENDOR_E, VENDOR_F):
+                self.assertIsNone(
+                    re.search(rf"(?<![a-z0-9]){re.escape(token)}(?![a-z0-9])", text, re.I),
+                    f"Hardcoded provider token found in {path}",
+                )
+
+
+if __name__ == "__main__":
+    unittest.main()

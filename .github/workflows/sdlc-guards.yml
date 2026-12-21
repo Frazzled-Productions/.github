@@ -133,8 +133,8 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
-          PUSH_BEFORE: ${{ github.event.before }}
-          PUSH_AFTER: ${{ github.event.after }}
+          PUSH_BEFORE: ${{ github.event.before || github.event.merge_group.base_sha }}
+          PUSH_AFTER: ${{ github.event.after || github.event.merge_group.head_sha }}
           MODE: ${{ inputs.mode }}
           WARN_RULES: ${{ inputs.warn-rules }}
           DISABLE_RULES: ${{ inputs.disable-rules }}
@@ -151,26 +151,15 @@ jobs:
           if [ "$EVENT_NAME" = "pull_request" ] || [ "$EVENT_NAME" = "pull_request_target" ]; then
             base=$(git merge-base "$PR_BASE" "$PR_HEAD")
             head="$PR_HEAD"
-          elif [ "$EVENT_NAME" = "push" ]; then
+          elif [ "$EVENT_NAME" = "push" ] || [ "$EVENT_NAME" = "merge_group" ]; then
             base="$PUSH_BEFORE"
             head="$PUSH_AFTER"
             if [ -z "$base" ] || [[ "$base" =~ ^0+$ ]]; then
-              echo "New branch push: nothing to diff against, skipping."
-              {
-                echo "result=pass"
-                echo "findings-count=0"
-                echo "duration-ms=0.0"
-              } >> "$GITHUB_OUTPUT"
-              exit 0
+              base=$(git hash-object -w -t tree /dev/null)
             fi
           else
-            echo "Event '$EVENT_NAME' has no PR or push diff range, skipping."
-            {
-              echo "result=pass"
-              echo "findings-count=0"
-              echo "duration-ms=0.0"
-            } >> "$GITHUB_OUTPUT"
-            exit 0
+            echo "::error::Unsupported event '$EVENT_NAME'. No comparison range."
+            exit 1
           fi
 
           python3 "$RUNNER_TEMP/frazzled-sdlc-tools/tools/ci/sdlc_guards.py" \

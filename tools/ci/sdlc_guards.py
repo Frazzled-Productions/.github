@@ -46,7 +46,6 @@ DEFAULT_PURE_CORE_DIRS: tuple[str, ...] = (
     "LoopYearEngine/Sources/",
     "KoinoriMorph/Sources/",
     "src/lib/",
-    "lib/",
     "app/lib/",
 )
 
@@ -206,13 +205,15 @@ PROVIDER_TOKEN_RE = _build_provider_regex()
 @dataclass(frozen=True)
 class FileDiff:
     path: str
-    status: str  # 'A', 'M', 'D'
+    status: str  # 'A', 'M', 'D', 'R'
     added_lines: tuple[tuple[int, str], ...] = ()
     removed_lines: tuple[str, ...] = ()
 
+    context: tuple[tuple[int, str], ...] = ()
+
     @property
-    def added_by_line(self) -> dict[int, str]:
-        return dict(self.added_lines)
+    def head_by_line(self) -> dict[int, str]:
+        return dict(self.context + self.added_lines)
 
 
 @dataclass(frozen=True)
@@ -232,23 +233,26 @@ class GuardConfig:
     provider_allowlist: tuple[str, ...] = ()
     pr_body: str = ""
     repo_root: pathlib.Path | None = None
+    head: str | None = None
+    lines: dict[str, list[str]] = field(default_factory=dict)
     file_contents: Mapping[str, str] = field(default_factory=dict)
 
 
 def _unquote_git_path(raw: str) -> str:
     if len(raw) >= 2 and raw[0] == '"' and raw[-1] == '"':
         inner = raw[1:-1]
-        return bytes(inner, "utf-8").decode("unicode_escape")
+        return inner.encode().decode("unicode_escape").encode("latin1").decode("utf-8", "replace")
     return raw
 
 
 def parse_unified_diff(diff_text: str) -> list[FileDiff]:
-    """Parse a unified git diff (ideally -U0) into per-file added/removed lines."""
+    """Parse a unified git diff (use -U1 for suppression context) into per-file added/removed lines."""
     files: list[FileDiff] = []
     cur_path: str | None = None
     cur_status = "M"
     added: list[tuple[int, str]] = []
     removed: list[str] = []
+    context: list[tuple[int, str]] = []
     in_header = False
     line_no = 0
 
@@ -260,28 +264,43 @@ def parse_unified_diff(diff_text: str) -> list[FileDiff]:
                     status=cur_status,
                     added_lines=tuple(added),
                     removed_lines=tuple(removed),
+                    context=tuple(context),
                 )
             )
 
-    for raw in diff_text.splitlines():
+    for raw in diff_text.split("\n"):
+        raw = raw.removesuffix("\r")
         if raw.startswith("diff --git "):
             flush()
+            # Empty and binary files may have no ---/+++ headers.
+            paths = raw[len("diff --git "):]
             cur_path = None
+            for separator in re.finditer(r' (?="?b/)', paths):
+                old = _unquote_git_path(paths[:separator.start()])[2:]
+                new = _unquote_git_path(paths[separator.end():])[2:]
+                if old == new:
+                    cur_path = new
+                    break
             cur_status = "M"
             added = []
             removed = []
+            context = []
             in_header = True
             line_no = 0
             continue
 
         if in_header:
-            if raw.startswith("--- /dev/null"):
+            if raw.startswith("deleted file mode"):
+                cur_status = "D"
+            elif raw.startswith("rename to "):
+                cur_path = _unquote_git_path(raw[10:])
+                cur_status = "R"
+            elif raw.startswith(("--- /dev/null", "new file mode")):
                 cur_status = "A"
             elif raw.startswith("+++ "):
-                target = _unquote_git_path(raw[4:].strip())
+                target = _unquote_git_path(raw[4:].rstrip("\t"))
                 if target == "/dev/null":
                     cur_status = "D"
-                    cur_path = None
                 elif target.startswith("b/"):
                     cur_path = target[2:]
                 else:
@@ -306,6 +325,7 @@ def parse_unified_diff(diff_text: str) -> list[FileDiff]:
         elif raw.startswith("-"):
             removed.append(raw[1:])
         elif raw.startswith(" "):
+            context.append((line_no, raw[1:]))
             line_no += 1
 
     flush()
@@ -331,6 +351,11 @@ def _read_file_text(path: str, config: GuardConfig) -> str | None:
     if path in config.file_contents:
         return config.file_contents[path]
     if config.repo_root is not None:
+        if config.head:
+            blob = subprocess.run(
+                ["git", "show", f"{config.head}:{path}"], cwd=config.repo_root, capture_output=True
+            )
+            return blob.stdout.decode("utf-8", "replace") if not blob.returncode else None
         candidate = config.repo_root / path
         if candidate.is_file():
             try:
@@ -346,19 +371,20 @@ def _is_suppressed(
     line_text: str,
     rule: str,
     config: GuardConfig,
-    added_map: Mapping[int, str],
+    head_map: Mapping[int, str],
 ) -> bool:
     if _line_has_valid_ignore(line_text, rule):
         return True
-    prev_added = added_map.get(line_no - 1)
-    if prev_added is not None and _line_has_valid_ignore(prev_added, rule):
+    previous = head_map.get(line_no - 1)
+    if previous is not None and _line_has_valid_ignore(previous, rule):
         return True
-    if line_no > 1:
-        full_text = _read_file_text(file_diff.path, config)
-        if full_text is not None:
-            lines = full_text.splitlines()
-            if line_no - 2 < len(lines) and _line_has_valid_ignore(lines[line_no - 2], rule):
-                return True
+    if line_no > 1 and config.head is None:
+        if file_diff.path not in config.lines:
+            text = _read_file_text(file_diff.path, config)
+            config.lines[file_diff.path] = text.split("\n") if text else []
+        lines = config.lines[file_diff.path]
+        if line_no - 2 < len(lines) and _line_has_valid_ignore(lines[line_no - 2], rule):
+            return True
     return False
 
 
@@ -536,11 +562,11 @@ def _check_display_string_key(diffs: Sequence[FileDiff], config: GuardConfig) ->
     for fd in diffs:
         if fd.status == "D" or not fd.path.endswith(".swift"):
             continue
-        added_map = fd.added_by_line
+        head_map = fd.head_by_line
         for line_no, raw in fd.added_lines:
             if _is_c_comment_line(raw):
                 continue
-            if _is_suppressed(fd, line_no, raw, "display-string-key", config, added_map):
+            if _is_suppressed(fd, line_no, raw, "display-string-key", config, head_map):
                 continue
             code = _strip_c_style_line_comment(raw)
             if SWIFT_DISPLAY_ID_RE.search(code):
@@ -609,13 +635,13 @@ def _check_hostile_decode(diffs: Sequence[FileDiff], config: GuardConfig) -> lis
     for fd in diffs:
         if fd.status == "D":
             continue
-        added_map = fd.added_by_line
+        head_map = fd.head_by_line
 
         if fd.path.endswith(".swift"):
             for line_no, raw in fd.added_lines:
                 if _is_c_comment_line(raw):
                     continue
-                if _is_suppressed(fd, line_no, raw, "hostile-decode", config, added_map):
+                if _is_suppressed(fd, line_no, raw, "hostile-decode", config, head_map):
                     continue
                 code = _strip_c_style_line_comment(raw)
 
@@ -634,7 +660,7 @@ def _check_hostile_decode(diffs: Sequence[FileDiff], config: GuardConfig) -> lis
                         )
                     )
 
-                prev_code = _strip_c_style_line_comment(added_map.get(line_no - 1, ""))
+                prev_code = _strip_c_style_line_comment(head_map.get(line_no - 1, ""))
                 if ".isFinite" in code or ".isFinite" in prev_code:
                     continue
 
@@ -682,7 +708,7 @@ def _check_hostile_decode(diffs: Sequence[FileDiff], config: GuardConfig) -> lis
                     if not re.search(rf"\btypeof\s+{re.escape(var_name)}\s*[!=]==?\s*[\"']string[\"']", code):
                         unverified_vars[var_name] = line_no
 
-                if _is_suppressed(fd, line_no, raw, "hostile-decode", config, added_map):
+                if _is_suppressed(fd, line_no, raw, "hostile-decode", config, head_map):
                     continue
 
                 if TS_FORMDATA_DIRECT_RE.search(code) or TS_FORMDATA_CAST_RE.search(code):
@@ -729,7 +755,7 @@ def _check_unicode_truncation(diffs: Sequence[FileDiff], config: GuardConfig) ->
     for fd in diffs:
         if fd.status == "D" or not fd.path.endswith(TS_JS_EXTENSIONS):
             continue
-        added_map = fd.added_by_line
+        head_map = fd.head_by_line
         recent_func_context: tuple[int, str] = (-100, "")
         for line_no, raw in fd.added_lines:
             if _is_c_comment_line(raw):
@@ -743,7 +769,7 @@ def _check_unicode_truncation(diffs: Sequence[FileDiff], config: GuardConfig) ->
 
             if TS_SAFE_SLICE_RE.search(code):
                 continue
-            if _is_suppressed(fd, line_no, raw, "unicode-truncation", config, added_map):
+            if _is_suppressed(fd, line_no, raw, "unicode-truncation", config, head_map):
                 continue
 
             for m in TS_SLICE_CALL_RE.finditer(code):
@@ -762,10 +788,11 @@ def _check_unicode_truncation(diffs: Sequence[FileDiff], config: GuardConfig) ->
                 )
                 lhs_target = assign_lhs.group(1) if assign_lhs else ""
                 is_display = (
-                    method == "substring"
-                    or bool(TS_STRING_CHAIN_RE.search(recv))
-                    or bool(TS_DISPLAY_VOCAB_RE.search(recv))
-                    or bool(TS_DISPLAY_VOCAB_RE.search(lhs_target))
+                    bool(TS_STRING_CHAIN_RE.search(recv))
+                    or any(
+                        TS_DISPLAY_VOCAB_RE.fullmatch(word)
+                        for word in re.split(r"[^a-zA-Z]+|(?<=[a-z])(?=[A-Z])", recv + " " + lhs_target)
+                    )
                     or in_truncate_fn
                 )
                 if is_display:
@@ -819,14 +846,16 @@ def _has_invariant_exemption(pr_body: str) -> bool:
 
 def _check_pure_core_tests(diffs: Sequence[FileDiff], config: GuardConfig) -> list[Finding]:
     pure_core_files: list[FileDiff] = []
-    has_test = False
+    tests = [fd.path for fd in diffs if _is_test_file(fd.path) and fd.added_lines]
     for fd in diffs:
-        if _is_test_file(fd.path):
-            has_test = True
-        if fd.status != "D" and _is_pure_core_prod_file(fd.path, config.pure_core_dirs):
+        if fd.status == "D" or not _is_pure_core_prod_file(fd.path, config.pure_core_dirs):
+            continue
+        directory = fd.path.rpartition("/")[0] + "/"
+        scope = directory.split("/Sources/")[0] + "/" if "/Sources/" in directory else directory
+        if not any(test.startswith(scope) for test in tests):
             pure_core_files.append(fd)
 
-    if not pure_core_files or has_test:
+    if not pure_core_files:
         return []
     if _has_invariant_exemption(config.pr_body):
         return []
@@ -872,11 +901,17 @@ def _check_provider_agnostic(diffs: Sequence[FileDiff], config: GuardConfig) -> 
             continue
         if _is_provider_path_allowed(fd.path, config.provider_allowlist):
             continue
-        added_map = fd.added_by_line
+        head_map = fd.head_by_line
         for line_no, raw in fd.added_lines:
-            if _is_suppressed(fd, line_no, raw, "provider-agnostic", config, added_map):
+            if _is_suppressed(fd, line_no, raw, "provider-agnostic", config, head_map):
                 continue
-            m = PROVIDER_TOKEN_RE.search(raw)
+            # Allow references to agent instructions and direct CLI invocations.
+            candidate = re.sub(r"\b[\w-]+\.md\b", "", raw, flags=re.I)
+            if fd.path.endswith((".sh", ".yaml", ".yml")):
+                command = re.match(r"\s*(?:-?\s*run:\s*|exec\s+)?([\w-]+)(?=\s|$)", candidate)
+                if command and PROVIDER_TOKEN_RE.fullmatch(command[1]):
+                    candidate = candidate[command.end():]
+            m = PROVIDER_TOKEN_RE.search(candidate)
             if m:
                 findings.append(
                     Finding(
@@ -913,6 +948,7 @@ def evaluate_diff(
     provider_dirs: Sequence[str] | None = None,
     provider_allowlist: Sequence[str] | None = None,
     pr_body: str = "",
+    head: str | None = None,
     repo_root: pathlib.Path | None = None,
     file_contents: Mapping[str, str] | None = None,
 ) -> list[Finding]:
@@ -924,10 +960,12 @@ def evaluate_diff(
         provider_dirs=tuple(provider_dirs) if provider_dirs is not None else DEFAULT_PROVIDER_DIRS,
         provider_allowlist=tuple(provider_allowlist or ()),
         pr_body=pr_body,
+        head=head,
         repo_root=repo_root,
         file_contents=file_contents or {},
     )
     file_diffs = parse_unified_diff(diff_text)
+    file_diffs = [fd for fd in file_diffs if fd.status != "R" or fd.added_lines or fd.removed_lines]
     findings: list[Finding] = []
     for rule_name in active_rules:
         handler = RULE_HANDLERS[rule_name]
@@ -943,8 +981,8 @@ def _git_diff(base: str, head: str, excludes: Sequence[str], cwd: pathlib.Path) 
         "diff",
         "--no-color",
         "--no-ext-diff",
-        "--no-renames",
-        "-U0",
+        "-M",
+        "-U1",  # Include the preceding head line for suppression checks.
         base,
         head,
         "--",
@@ -1070,6 +1108,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         pure_core_dirs=pure_core_dirs,
         provider_allowlist=provider_allowlist,
         pr_body=pr_body,
+        head=args.head if not args.diff_file else None,
         repo_root=repo_root if not args.diff_file else None,
     )
     duration_ms = (time.monotonic() - started) * 1000.0
@@ -1095,10 +1134,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         }
         print(json.dumps(payload, indent=2))
     else:
+        counts = {"warning": 0, "error": 0}
         for f in findings:
             level = "warning" if (args.mode == "warn" or f.rule in warn_rules) else "error"
             msg = _escape_annotation(f"[{f.rule}] {f.message}")
-            print(f"::{level} file={f.path},line={f.line}::{msg}")
+            if counts[level] >= 10:
+                continue
+            counts[level] += 1
+            path = _escape_annotation(f.path).replace(",", "%2C").replace(":", "%3A")
+            print(f"::{level} file={path},line={f.line}::{msg}")
         if not findings:
             print(f"SDLC programmatic guards: PASSED ({len(active_rules)} rules in {duration_ms:.1f} ms).")
         elif not enforced_failures:

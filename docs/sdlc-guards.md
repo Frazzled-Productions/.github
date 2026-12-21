@@ -15,8 +15,8 @@ diff, so untouched legacy code never blocks new work.
 | `display-string-key` | Added `*.swift` lines | SwiftUI `id: \.name`, `id: \.title`, `id: \.label`, `id: \.displayName` and Swift Charts `x: .value(..., <formatted string>)` | Use `Identifiable` / `id: \.id` for views; plot `Date` or numeric indices and format axis labels separately |
 | `hostile-decode` | Added `*.swift`, `*.ts`, `*.tsx`, `*.js`, `*.jsx`, `*.mjs`, `*.cjs` lines | Swift `Dictionary(uniqueKeysWithValues:)`, unguarded `Int(<floating-point>)` conversions, and TS/JS string method calls or `as string` casts on `formData.get(...)` without a `typeof === "string"` guard | Use `Dictionary(_:uniquingKeysWith:)`, `Int(exactly:)` (or `.isFinite` + clamp), and `if (typeof val !== "string")` before calling string methods |
 | `unicode-truncation` | Added TS/JS lines | UTF-16 `.slice(0, N)` or `.substring(0, N)` on user-facing display, caption, attribution or truncation strings | Use `Array.from(str).slice(0, N).join("")`, `[...str].slice(0, N).join("")`, or `Intl.Segmenter` |
-| `pure-core-tests` | PRs modifying production files in pure-core directories (`RoastEngine/Sources/`, `LoopYearEngine/Sources/`, `KoinoriMorph/Sources/`, `src/lib/`, `lib/`, `app/lib/`) | Pure-core production edits with no paired test or invariant file in the PR diff | Add or update a test/invariant file in the same PR, or document `invariant-exempt: <reason>` in the PR body |
-| `provider-agnostic` | Added lines under `.github/workflows/`, `scripts/` or `openspec/` | Hardcoded AI vendor or model-family identifiers outside allow-listed docs or config schemas | Inject provider/model settings via configuration, keep schemas in `*.schema.json` / `schemas/` / `ai-providers.*`, or escape intentionally |
+| `pure-core-tests` | PRs modifying production files in pure-core directories (`RoastEngine/Sources/`, `LoopYearEngine/Sources/`, `KoinoriMorph/Sources/`, `src/lib/`, `app/lib/`) | Pure-core production edits with no paired test or invariant file in the PR diff | Add or update a test/invariant file under the same Swift package or production directory with at least one added test line, or document `invariant-exempt: <reason>` in the PR body |
+| `provider-agnostic` | Added lines under `.github/workflows/`, `scripts/` or `openspec/` | Hardcoded AI vendor or model-family identifiers outside allow-listed docs or config schemas (Markdown filenames and direct shell or workflow CLI commands are allowed) | Inject provider/model settings via configuration, keep schemas in `*.schema.json` / `schemas/` / `ai-providers.*`, or escape intentionally |
 
 ## Escape hatches
 
@@ -66,7 +66,7 @@ jobs:
 - `provider-allowlist`: newline-separated globs exempt from `provider-agnostic`.
 - `exclude`: newline-separated git pathspec globs excluded from diff scanning.
 - `runs-on`: runner labels as a JSON array, JSON string, or raw label. Empty routes to
-  `vars.LIGHT_RUNNER` on private repos and `ubuntu-latest` on public repos.
+  `vars.LIGHT_RUNNER` when set, otherwise `ubuntu-latest`.
 - `job-name`: custom job display name (default `SDLC programmatic guards`).
 - `timeout-minutes`: job timeout in minutes (default `5`).
 
@@ -83,7 +83,9 @@ jobs:
    positives against your repository layout.
 2. **Enforce on PRs:** switch to `mode: enforce` with `pull_request.types: [opened, edited, synchronize, reopened]`.
 3. **Require in branch ruleset:** add the check (`SDLC guards / SDLC programmatic guards`) to the
-   base branch ruleset. The reusable job carries no `if:`, so it never silently skips as green.
+   base branch ruleset. The job handles PRs, pushes and merge groups.
+   New branches compare against the empty tree. Unsupported events fail explicitly.
+   Annotations show the first ten findings per severity. The summary retains the full list.
 
 ## Local CLI usage
 

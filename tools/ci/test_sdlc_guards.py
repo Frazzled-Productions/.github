@@ -13,6 +13,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 TOOLS_CI = pathlib.Path(__file__).resolve().parent
 ROOT = TOOLS_CI.parents[1]
@@ -322,6 +323,10 @@ class UnicodeTruncationGuardTests(unittest.TestCase):
                 'const safe2 = [...attribution].slice(0, 40).join("");',
                 'const seg = new Intl.Segmenter("en", { granularity: "grapheme" });',
                 'const safe3 = Array.from(seg.segment(caption), (s) => s.segment).slice(0, 80).join("");',
+                "const names = users.slice(0, 5)",
+                "messages.slice(0, 50)",
+                "comments.slice(0, 3)",
+                'url.substring(0, url.indexOf("?"))',
                 "const topFive = items.slice(0, 5);",
                 "function renderTitles(rows: Row[]) { return rows.slice(0, 5); }",
                 "const shortSha = commitSha.slice(0, 7);",
@@ -447,6 +452,7 @@ class DiffScopingAndCliTests(unittest.TestCase):
             legacy_file.write_text(
                 "ForEach(items, id: \\.name) { _ in }\n"
                 "let d = Dictionary(uniqueKeysWithValues: pairs)\n"
+                "// sdlc-guard-ignore: stable fixture\n"
                 "let safe = 1\n",
                 encoding="utf-8",
             )
@@ -456,11 +462,13 @@ class DiffScopingAndCliTests(unittest.TestCase):
                 ["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True
             ).stdout.strip()
 
+            legacy_file = legacy_file.rename(repo / "Moved.swift")
             # Modify only a clean line; legacy traps remain untouched and MUST NOT fail.
             legacy_file.write_text(
                 "ForEach(items, id: \\.name) { _ in }\n"
                 "let d = Dictionary(uniqueKeysWithValues: pairs)\n"
-                "let safe = 2\n",
+                "// sdlc-guard-ignore: stable fixture\n"
+                "ForEach(items, id: \\.title) {}\n",
                 encoding="utf-8",
             )
             subprocess.run(["git", "add", "."], cwd=repo, check=True)
@@ -469,6 +477,7 @@ class DiffScopingAndCliTests(unittest.TestCase):
                 ["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True
             ).stdout.strip()
 
+            legacy_file.write_text("unrelated checkout content")
             proc = subprocess.run(
                 [sys.executable, str(SCRIPT_PATH), "--base", base, "--head", head, "--mode", "enforce"],
                 cwd=repo,
@@ -534,6 +543,59 @@ class DiffScopingAndCliTests(unittest.TestCase):
             self.assertEqual(proc_rule_warn.returncode, 0)
             self.assertIn("::warning file=App/View.swift,line=1::[display-string-key]", proc_rule_warn.stdout)
 
+    def test_disk_runtime(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            path = root / "scripts/bundle.js"
+            path.parent.mkdir()
+            lines = ["const x = 42;"] * 20000
+            path.write_text("\n".join(lines))
+            diff = make_diff("scripts/bundle.js", lines)
+            start = time.process_time()
+            with mock.patch.object(sdlc_guards, "_read_file_text", wraps=sdlc_guards._read_file_text) as read:
+                self.assertEqual(sdlc_guards.evaluate_diff(diff, repo_root=root), [])
+                read.assert_called_once()
+            self.assertLess(time.process_time() - start, 2)
+
+    def test_invalid_revision(self):
+        proc = subprocess.run([sys.executable, str(SCRIPT_PATH), "--base", "deadbeef"],
+                              cwd=SCRIPT_PATH.parent, capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("git diff failed", proc.stderr)
+
+    def test_paths_status_and_context(self):
+        diff = (
+            'diff --git a/empty file b/empty file\nnew file mode 100644\n'
+            'diff --git a/img b/img\nBinary files a/img and b/img differ\n'
+            'diff --git a/gone b/gone\ndeleted file mode 100644\n--- a/gone\n+++ /dev/null\n'
+            'diff --git a/x b/x\n--- a/x\n+++ "b/é\\t\\303\\251.ts"\n'
+            '@@ -3,1 +3,3 @@\n context\n+one\u2028two\x0c\n+three\n'
+        )
+        files = sdlc_guards.parse_unified_diff(diff)
+        self.assertEqual([(f.path, f.status) for f in files],
+                         [("empty file", "A"), ("img", "M"), ("gone", "D"), ("é\té.ts", "M")])
+        self.assertEqual(files[-1].added_lines, ((4, "one\u2028two\x0c"), (5, "three")))
+
+    def test_provider_command_and_instruction_reference(self):
+        diff = (make_diff("scripts/x.sh", [f"{VENDOR_C} --help"])
+                + make_diff(".github/workflows/x.yml", [f"  - run: {VENDOR_C} --version"])
+                + make_diff("openspec/x.md", [f"Read {VENDOR_C.upper()}.md"]))
+        self.assertEqual(sdlc_guards.evaluate_diff(diff), [])
+
+    def test_core_scope(self):
+        diff = make_diff("src/lib/a.ts", ["x"]) + make_diff("other/a.test.ts", ["x"])
+        self.assertEqual(len(sdlc_guards.evaluate_diff(diff)), 1)
+        self.assertEqual(sdlc_guards.evaluate_diff(make_diff("lib/ui.dart", ["x"])), [])
+
+    def test_annotation_limit_and_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "patch"
+            path.write_text(make_diff("a,b:c.ts", ["caption.slice(0, 5)"] * 12))
+            proc = subprocess.run([sys.executable, str(SCRIPT_PATH), "--diff-file", str(path)],
+                                  cwd=tmp, capture_output=True, text=True)
+            self.assertEqual(proc.stdout.count("::error file=a%2Cb%3Ac.ts"), 10)
+            self.assertIn("12 error(s)", proc.stdout)
+
     def test_runtime_is_well_under_two_seconds_on_large_diff(self):
         chunks = [
             make_diff(f"App/Views/View{i}.swift", [f"let value{j} = {j}" for j in range(50)])
@@ -552,6 +614,10 @@ class WorkflowAndDocsHygieneTests(unittest.TestCase):
         text = WORKFLOW_PATH.read_text(encoding="utf-8")
         self.assertIn("workflow_call:", text)
         self.assertIn("vars.LIGHT_RUNNER", text)
+        self.assertIn("github.event.merge_group.head_sha", text)
+        self.assertIn("Unsupported event", text)
+        self.assertNotIn("result=pass", text)
+        self.assertIn("vars.LIGHT_RUNNER", DOC_PATH.read_text())
         self.assertRegex(text, r"actions/checkout@[0-9a-f]{40}")
         self.assertIn("persist-credentials: false", text)
         # Required check job must have no job-level `if:`.

@@ -1,15 +1,15 @@
 name: OpenSpec archive (reusable)
 
-# Archives every OpenSpec change on the caller's base branch into its main specs once the change's PR
-# has merged (owner decision 22 October 2026; OpenSpec's docs/team-workflow.md recommends archiving
-# after merge). Moved here from roast-conductor (owner decision 23 October 2026) so every app repo
-# adopts it with a short caller. By default every active change found on the base branch
-# (openspec/changes/<name>, not under archive/) is taken as merged, which holds where proposals live
-# on branches until built. A repo whose approved proposals merge to the base branch before their build
-# sets skip-not-started: true, and the job then leaves in place each change with at least one task and
-# none ticked, naming it in the run log (koinori #2591). A change with some tasks ticked and some not
-# still fails loudly, as does a not-started change when the input is off. A build merged with no task
-# ticked looks like a proposal and is skipped quietly: a known limit of the input.
+# Archives each completed OpenSpec change on the caller's base branch into its main specs once the
+# change's PR has merged (owner decision 22 October 2026; OpenSpec's docs/team-workflow.md
+# recommends archiving after merge). Moved here from roast-conductor (owner decision 23 October 2026)
+# so every app repo adopts it with a short caller. Each active change (openspec/changes/<name>, not
+# under archive/) is validated and archived independently: any incomplete change (with one or more
+# unticked tasks, by `openspec list --json`) is left in place with a ::warning:: annotation instead
+# of blocking completed changes from archiving. If a completed change fails archiving or strict
+# validation, its working-tree edits are rolled back so other completed changes still archive cleanly
+# into the PR, and the failed change opens or updates its own failure issue before the job exits 1.
+# `skip-not-started` is kept as a no-op input so existing callers keep working.
 #
 # The Python and shell tools come from this repository at the commit this workflow runs from
 # (job.workflow_sha: the SHA or tag the caller pins; for an annotated tag GitHub gives the tag object,
@@ -17,12 +17,14 @@ name: OpenSpec archive (reusable)
 # never come from the caller's tree, so a change in the caller cannot alter the guards it is judged by.
 #
 # archive job (caller's push to the base branch touching openspec/changes, or "Run workflow"):
-#   1. From a fresh fetch of the base branch, on the archive branch, archive each active change (less
-#      the not-started ones when skip-not-started is set) in name order with `openspec archive <name> --yes`, check the result (tools/openspec/archive.py:
-#      no "TBD - created" Purpose, `openspec validate --specs --strict`, `openspec validate
-#      --archived` (every archived change has all its tasks ticked), no em dash in openspec/,
-#      nothing outside openspec/ touched) and commit it as "Archive OpenSpec change <name> into the
-#      main specs".
+#   1. From a fresh fetch of the base branch, on the archive branch, skip any incomplete active
+#      change (unticked tasks) with a ::warning:: annotation, then archive each remaining active
+#      change independently in name order with `openspec archive <name> --yes`, check the result
+#      (tools/openspec/archive.py: no "TBD - created" Purpose, `openspec validate --specs --strict`,
+#      `openspec validate --archived` (every archived change has all its tasks ticked), no em dash in
+#      openspec/, nothing outside openspec/ touched) and commit it as "Archive OpenSpec change <name>
+#      into the main specs". A completed change that fails archiving or checks is rolled back cleanly
+#      and recorded so later completed changes still archive.
 #   2. Push the branch (re-fetching and rebuilding once if the push is refused) and open, or reuse,
 #      the PR into the base branch. When the change names would run past 200 characters, the PR title
 #      and any failure issue's title give the count instead (GitHub refuses a title over 256), and the
@@ -114,9 +116,8 @@ on:
         default: 30
       skip-not-started:
         description: >-
-          Leave in place each change with at least one task and none ticked (its build has not merged)
-          and name it in the run log, instead of failing on it. For repos whose approved proposals merge
-          to the base branch before their build.
+          No longer used, kept so existing callers still work. Every incomplete change with unticked
+          tasks is now skipped with a warning annotation.
         type: boolean
         default: false
 
@@ -143,7 +144,6 @@ jobs:
       BRANCH: ${{ inputs.archive-branch }}
       BASE: ${{ inputs.base-branch }}
       REQUIRED_CONTEXTS: ${{ inputs.required-contexts }}
-      SKIP_NOT_STARTED: ${{ inputs.skip-not-started }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     steps:
       - name: Fetch the shared OpenSpec tools at this workflow's commit
@@ -211,27 +211,76 @@ jobs:
           unknown=$(comm -23 <(printf '%s\n' "$required") <(printf '%s\n' "$REQUIRED_CONTEXTS" | sort -u) | sed '/^$/d')
           [ -z "$unknown" ] || fail "all changes" "$BASE's ruleset requires checks this workflow does not start: $unknown. Update required-contexts in the caller workflow."
 
-          build() { # archive every active change on a fresh branch from the latest base; prints nothing on success
+          skipped_warnings=()
+          failed_names=()
+          failed_reasons=()
+          failed_logs=()
+
+          emit_warnings() {
+            local w
+            for w in ${skipped_warnings[@]+"${skipped_warnings[@]}"}; do
+              printf '%s\n' "$w"
+            done
+          }
+
+          report_failed_changes() {
+            local i
+            for ((i = 0; i < ${#failed_names[@]}; i++)); do
+              report_failure "${failed_names[i]}" "${failed_reasons[i]}" "${failed_logs[i]}"
+              rm -f "${failed_logs[i]}"
+            done
+          }
+
+          build() { # archive each completed change independently on a fresh branch from the latest base
+            local name list err listed line before_sha change_log
+            skipped_warnings=()
+            for change_log in ${failed_logs[@]+"${failed_logs[@]}"}; do rm -f "$change_log"; done
+            failed_names=()
+            failed_reasons=()
+            failed_logs=()
+
             if ! { git fetch --quiet origin "$BASE" && git checkout --quiet -B "$BRANCH" "origin/$BASE"; }; then fail "all changes" "Could not fetch $BASE."; fi
-            local name list err
             # Read into a variable first: through `done < <(...)` a failed list would be an empty one,
             # and the job would exit 0 with "Nothing to archive.".
             err=$(mktemp)
-            if [ "$SKIP_NOT_STARTED" = true ]; then
-              list=$(python3 "$TOOLS/tools/openspec/archive.py" list --skip-not-started 2> "$err")
-            else
-              list=$(python3 "$TOOLS/tools/openspec/archive.py" list 2> "$err")
+            list=$(python3 "$TOOLS/tools/openspec/archive.py" list --skip-incomplete 2> "$err")
+            listed=$?
+            if [ "$listed" != 0 ]; then
+              cat "$err" >&2
+              cat "$err" >> "$LOG"
+              rm -f "$err"
+              fail "all changes" "Could not list the active changes (output below)."
             fi
-            local listed=$?
-            cat "$err" >&2
+            while IFS= read -r line; do
+              [ -n "$line" ] || continue
+              skipped_warnings+=("$line")
+            done < "$err"
             cat "$err" >> "$LOG"
-            [ "$listed" = 0 ] || fail "all changes" "Could not list the active changes (output below)."
+            rm -f "$err"
+
             while IFS= read -r name; do
               [ -n "$name" ] || continue
               # OpenSpec change names are kebab-case; anything else is refused rather than used in commands.
               [[ "$name" =~ ^[a-z0-9][a-z0-9-]*$ ]] || fail "unexpected change folder" "openspec/changes has a folder named '$name', which is not a kebab-case change name."
-              python3 "$TOOLS/tools/openspec/archive.py" archive "$name" >> "$LOG" 2>&1 || fail "$name" "Archiving or the checks failed (output below)."
-              if ! { git add -A openspec && git commit --quiet -m "Archive OpenSpec change $name into the main specs"; }; then fail "$name" "Could not commit the archive."; fi
+              before_sha=$(git rev-parse HEAD)
+              change_log=$(mktemp)
+              if python3 "$TOOLS/tools/openspec/archive.py" archive "$name" > "$change_log" 2>&1; then
+                cat "$change_log" >> "$LOG"
+                if git add -A openspec >> "$change_log" 2>&1 && git commit --quiet -m "Archive OpenSpec change $name into the main specs" >> "$change_log" 2>&1; then
+                  rm -f "$change_log"
+                else
+                  { git reset --hard --quiet "$before_sha" && git clean -fdq; } || fail "all changes" "Could not reset the working tree after $name failed to commit."
+                  failed_names+=("$name")
+                  failed_reasons+=("Could not commit the archive.")
+                  failed_logs+=("$change_log")
+                fi
+              else
+                cat "$change_log" >> "$LOG"
+                { git reset --hard --quiet "$before_sha" && git clean -fdq; } || fail "all changes" "Could not reset the working tree after $name failed."
+                failed_names+=("$name")
+                failed_reasons+=("Archiving or the checks failed (output below).")
+                failed_logs+=("$change_log")
+              fi
             done <<< "$list"
             # Judged from git's raw diff with renames split, so nothing outside openspec/ and no symlink slips in.
             if [ -n "$(git rev-list "origin/$BASE..HEAD")" ] && ! python3 "$TOOLS/tools/ci/changed_files.py" openspec "origin/$BASE..HEAD" >> "$LOG" 2>&1; then
@@ -241,7 +290,14 @@ jobs:
 
           build
           names=$(git log --reverse --format=%s "origin/$BASE..HEAD" | sed -E 's/^Archive OpenSpec change (.*) into the main specs$/\1/')
-          if [ -z "$names" ]; then echo "Nothing to archive."; exit 0; fi
+          if [ -z "$names" ]; then
+            emit_warnings
+            if [ "${#failed_names[@]}" -gt 0 ]; then
+              report_failed_changes
+              exit 1
+            fi
+            echo "Nothing to archive."; exit 0
+          fi
           label=$(paste -sd ',' - <<< "$names" | sed 's/,/, /g')
           count=$(wc -l <<< "$names" | tr -d ' ')
           # GitHub refuses a title over 256 characters: past 200 of names, titles give the count and the
@@ -253,8 +309,23 @@ jobs:
           if ! git push --quiet --force origin "HEAD:refs/heads/$BRANCH" >> "$LOG" 2>&1; then
             echo "Push refused; rebuilding once from the latest $BASE." | tee -a "$LOG"
             build
+            names=$(git log --reverse --format=%s "origin/$BASE..HEAD" | sed -E 's/^Archive OpenSpec change (.*) into the main specs$/\1/')
+            if [ -z "$names" ]; then
+              emit_warnings
+              if [ "${#failed_names[@]}" -gt 0 ]; then
+                report_failed_changes
+                exit 1
+              fi
+              echo "Nothing to archive."; exit 0
+            fi
+            label=$(paste -sd ',' - <<< "$names" | sed 's/,/, /g')
+            count=$(wc -l <<< "$names" | tr -d ' ')
+            short=$label
+            [ "${#label}" -le 200 ] || short="$count changes"
+            in_run="Changes in this run: $label."
             git push --quiet --force origin "HEAD:refs/heads/$BRANCH" >> "$LOG" 2>&1 || fail "$short" "Could not push $BRANCH. $in_run"
           fi
+          emit_warnings
           sha=$(git rev-parse HEAD)
 
           if [ "$count" = 1 ]; then title="Archive OpenSpec change $names into the main specs"
@@ -281,6 +352,11 @@ jobs:
           while IFS= read -r n; do [ -z "$n" ] || archived+=("$n"); done <<< "$names"
           python3 "$TOOLS/tools/openspec/close_resolved.py" "$GITHUB_REPOSITORY" "$pr" "$RUN_URL" ${archived[@]+"${archived[@]}"} \
             || echo "::warning::Could not run the issue closer; close any fixed \"OpenSpec archive failed\" issue by hand."
+
+          if [ "${#failed_names[@]}" -gt 0 ]; then
+            report_failed_changes
+            exit 1
+          fi
 
   stuck:
     name: Check for a stuck archive PR

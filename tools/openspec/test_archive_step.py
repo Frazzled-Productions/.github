@@ -5,8 +5,9 @@ Needs git and the openspec CLI (the pinned binary on self-test).
 
 The step's script is read from the workflow file, so these tests judge what ships. It runs in a clone
 of a local bare origin, with the fake gh (which refuses a title over 256 characters, as GitHub does)
-and stubs for approve_runs.py and close_resolved.py, which talk to GitHub. Covers the opt-in
-`skip-not-started` input and the short titles (koinori #2591).
+and stubs for approve_runs.py and close_resolved.py, which talk to GitHub. Covers per-change archive
+isolation (skipping incomplete changes with warning annotations, isolating failed completed changes)
+and the short titles (koinori #2591).
 """
 import os
 import pathlib
@@ -70,11 +71,14 @@ class ArchiveStep(unittest.TestCase):
     def git(self, cwd, *args):
         return subprocess.run(["git", *GIT_ID, *args], cwd=cwd, check=True, capture_output=True, text=True).stdout
 
-    def change(self, name, tasks):
+    def change(self, name, tasks, spec_delta=None, capability="x"):
         d = self.seed / "openspec/changes" / name
         d.mkdir(parents=True)
         (d / "proposal.md").write_text(PROPOSAL)
         (d / "tasks.md").write_text("# Tasks\n\n## 1. Work\n\n" + tasks)
+        if spec_delta is not None:
+            (d / "specs" / capability).mkdir(parents=True)
+            (d / "specs" / capability / "spec.md").write_text(spec_delta)
 
     def run_step(self, **env):
         self.git(self.seed, "add", "-A")
@@ -83,6 +87,7 @@ class ArchiveStep(unittest.TestCase):
         subprocess.run(["git", "clone", "-q", "-b", "qa", str(self.origin), str(self.work)], check=True)
         proc = subprocess.run(["bash", "-c", step_script()], cwd=self.work, env={**self.env, **env},
                               capture_output=True, text=True)
+        self.last_stdout, self.last_stderr = proc.stdout, proc.stderr
         return proc.returncode, proc.stdout + proc.stderr
 
     def gh_calls(self, verb):
@@ -93,34 +98,103 @@ class ArchiveStep(unittest.TestCase):
                              capture_output=True, text=True)
         return out.stdout.splitlines() if out.returncode == 0 and out.stdout.strip() else []
 
-    # skip-not-started
+    def archive_tree_paths(self):
+        out = subprocess.run(["git", "ls-tree", "-r", "--name-only", "openspec-archive"], cwd=self.origin,
+                             capture_output=True, text=True)
+        return out.stdout.splitlines() if out.returncode == 0 else []
+
+    # Per-change isolation and skipping incomplete changes
 
     def test_skip_on_leaves_a_proposal_and_archives_the_built_change(self):
         self.change("a-proposal", "- [ ] 1.1 a\n- [ ] 1.2 b\n")
         self.change("b-built", "- [x] 1.1 a\n")
         code, out = self.run_step(SKIP_NOT_STARTED="true")
         self.assertEqual(code, 0, out)
-        self.assertIn("Not started (no task ticked), left in place: a-proposal", out)
+        self.assertIn("::warning::", self.last_stdout)
+        self.assertIn("a-proposal", self.last_stdout)
+        self.assertIn("2 unticked tasks (0/2 completed)", self.last_stdout)
         (create,) = self.gh_calls(["pr", "create"])
         self.assertEqual(fakegh.option(create, "--title"), "Archive OpenSpec change b-built into the main specs")
         self.assertEqual(self.pushed(), ["Archive OpenSpec change b-built into the main specs"])
+        self.assertEqual(self.gh_calls(["issue", "create"]), [])
 
-    def test_skip_off_still_fails_on_a_proposal(self):
+    def test_incomplete_proposal_is_skipped_by_default_with_warning_annotation(self):
         self.change("a-proposal", "- [ ] 1.1 a\n")
+        code, out = self.run_step()
+        self.assertEqual(code, 0, out)
+        self.assertIn("::warning::", self.last_stdout)
+        self.assertIn("a-proposal", self.last_stdout)
+        self.assertIn("1 unticked task (0/1 completed)", self.last_stdout)
+        self.assertIn("Nothing to archive.", out)
+        self.assertEqual(self.gh_calls(["issue", "create"]), [])
+        self.assertEqual(self.gh_calls(["pr", "create"]), [])
+        self.assertEqual(self.pushed(), [])
+
+    def test_partly_ticked_change_is_skipped_and_completed_changes_archive_cleanly(self):
+        self.change("a-done", "- [x] 1.1 a\n")
+        self.change("b-partial", "- [x] 1.1 a\n- [x] 1.2 b\n- [x] 1.3 c\n- [x] 1.4 d\n- [x] 1.5 e\n- [ ] 1.6 f\n")
+        self.change("c-done", "- [x] 1.1 a\n")
+        code, out = self.run_step()
+        self.assertEqual(code, 0, out)
+        self.assertIn("::warning::", self.last_stdout)
+        self.assertIn("b-partial", self.last_stdout)
+        self.assertIn("1 unticked task (5/6 completed)", self.last_stdout)
+        (create,) = self.gh_calls(["pr", "create"])
+        self.assertEqual(fakegh.option(create, "--title"),
+                         "Archive OpenSpec changes a-done, c-done into the main specs")
+        self.assertEqual(self.pushed(), [
+            "Archive OpenSpec change c-done into the main specs",
+            "Archive OpenSpec change a-done into the main specs",
+        ])
+        self.assertEqual(self.gh_calls(["issue", "create"]), [])
+        paths = self.archive_tree_paths()
+        self.assertIn("openspec/changes/b-partial/tasks.md", paths)
+        self.assertFalse(any(p.startswith("openspec/changes/a-done/") for p in paths))
+        self.assertFalse(any(p.startswith("openspec/changes/c-done/") for p in paths))
+
+    def test_incomplete_change_before_completed_change_does_not_block_archiving(self):
+        tasks = "".join(f"- [x] 1.{i} done\n" for i in range(1, 13)) + "- [ ] 1.13 left\n"
+        self.change("a-incomplete", tasks)
+        self.change("b-done", "- [x] 1.1 a\n")
+        code, out = self.run_step()
+        self.assertEqual(code, 0, out)
+        self.assertIn("::warning::", self.last_stdout)
+        self.assertIn("a-incomplete", self.last_stdout)
+        self.assertIn("1 unticked task (12/13 completed)", self.last_stdout)
+        (create,) = self.gh_calls(["pr", "create"])
+        self.assertEqual(fakegh.option(create, "--title"), "Archive OpenSpec change b-done into the main specs")
+        self.assertEqual(self.pushed(), ["Archive OpenSpec change b-done into the main specs"])
+        self.assertEqual(self.gh_calls(["issue", "create"]), [])
+
+    def test_broken_completed_change_does_not_block_valid_completed_change(self):
+        bad_delta = ("## ADDED Requirements\n\n### Requirement: Broken thing\nThe thing SHALL work.\n\n"
+                     "#### Scenario: Works\n- **WHEN** used\n- **THEN** it works\n")
+        self.change("a-broken", "- [x] 1.1 done\n", spec_delta=bad_delta, capability="missing-purpose")
+        self.change("b-done", "- [x] 1.1 done\n")
+        code, out = self.run_step()
+        self.assertEqual(code, 1, out)
+        (create,) = self.gh_calls(["pr", "create"])
+        self.assertEqual(fakegh.option(create, "--title"), "Archive OpenSpec change b-done into the main specs")
+        self.assertEqual(self.pushed(), ["Archive OpenSpec change b-done into the main specs"])
+        paths = self.archive_tree_paths()
+        self.assertIn("openspec/changes/a-broken/tasks.md", paths)
+        self.assertFalse(any("missing-purpose" in p and p.startswith("openspec/specs/") for p in paths))
+        self.assertFalse(any("a-broken" in p and p.startswith("openspec/changes/archive/") for p in paths))
+        (issue,) = self.gh_calls(["issue", "create"])
+        self.assertEqual(fakegh.option(issue, "--title"), "OpenSpec archive failed: a-broken")
+        self.assertIn("TBD - created", fakegh.option(issue, "--body"))
+        self.assertNotIn("b-done", fakegh.option(issue, "--body"))
+
+    def test_non_kebab_folder_with_unticked_tasks_still_fails_immediately(self):
+        self.change("Bad_Name", "- [ ] 1.1 left\n")
+        self.change("b-done", "- [x] 1.1 done\n")
         code, out = self.run_step()
         self.assertEqual(code, 1, out)
         (issue,) = self.gh_calls(["issue", "create"])
-        self.assertEqual(fakegh.option(issue, "--title"), "OpenSpec archive failed: a-proposal")
+        self.assertEqual(fakegh.option(issue, "--title"), "OpenSpec archive failed: unexpected change folder")
         self.assertEqual(self.pushed(), [])
 
-    def test_skip_on_still_fails_on_a_partly_ticked_change(self):
-        self.change("a-partial", "- [x] 1.1 a\n- [ ] 1.2 b\n")
-        code, out = self.run_step(SKIP_NOT_STARTED="true")
-        self.assertEqual(code, 1, out)
-        (issue,) = self.gh_calls(["issue", "create"])
-        self.assertEqual(fakegh.option(issue, "--title"), "OpenSpec archive failed: a-partial")
-
-    def test_skip_on_with_unreadable_task_counts_fails_and_lands_nothing(self):
+    def test_unreadable_task_counts_fails_and_lands_nothing(self):
         self.change("b-built", "- [x] 1.1 a\n")
         fake = self.dir / "brokenbin"
         fake.mkdir()
@@ -129,7 +203,7 @@ class ArchiveStep(unittest.TestCase):
         # Archive still works; only `openspec list` fails.
         (fake / "openspec").write_text(f'#!/bin/sh\n[ "$1" = list ] && {{ echo broken >&2; exit 7; }}\nexec "{real}" "$@"\n')
         (fake / "openspec").chmod(0o755)
-        code, out = self.run_step(SKIP_NOT_STARTED="true", PATH=f"{fake}{os.pathsep}{self.env['PATH']}")
+        code, out = self.run_step(PATH=f"{fake}{os.pathsep}{self.env['PATH']}")
         self.assertEqual(code, 1, out)
         self.assertNotIn("Nothing to archive", out)
         (issue,) = self.gh_calls(["issue", "create"])
@@ -140,7 +214,8 @@ class ArchiveStep(unittest.TestCase):
         self.change("a-proposal", "- [ ] 1.1 a\n")
         code, out = self.run_step(SKIP_NOT_STARTED="true")
         self.assertEqual(code, 0, out)
-        self.assertIn("Not started (no task ticked), left in place: a-proposal", out)
+        self.assertIn("::warning::", self.last_stdout)
+        self.assertIn("a-proposal", self.last_stdout)
         self.assertIn("Nothing to archive.", out)
         self.assertEqual(self.gh_calls(["pr", "create"]), [])
         self.assertEqual(self.pushed(), [])

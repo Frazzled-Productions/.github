@@ -29,12 +29,14 @@ if [ "$#" -eq 0 ]; then
   exit 2
 fi
 
-# The launch infrastructure signatures, as koinori lists them (each entry is dated and explained in
-# koinori's copy). "No such process" is anchored to a launch-failure context.
-LAUNCH_FAILURE_RE='Simulator device failed to launch|Failed to install or launch the test runner|Failed to get launch progress|did not return a process handle|failed to launch.*No such process|test runner timed out while preparing to run tests|test runner hung before establishing connection|Failed to get screenshot|Timed out while requesting screenshot'
-# A UI test prints these too when the element it waits for never appears, which is a real app or test
-# bug (.github #29), so they count as the launch flake only when no test had started.
-UI_QUERY_RE='Failed to get matching snapshots|Timed out while evaluating UI query'
+# The launch and simulator-boot infrastructure signatures, as koinori lists them (each entry is dated
+# and explained in koinori's copy), extended with transient simulator boot/CoreSimulator timeouts.
+# "No such process" is anchored to a launch-failure context.
+LAUNCH_FAILURE_RE='Simulator device failed to launch|Simulator device failed to boot|Unable to boot the Simulator|Timed out waiting for simulator to boot|Failed to install or launch the test runner|Failed to get launch progress|did not return a process handle|failed to launch.*No such process|test runner timed out while preparing to run tests|test runner hung before establishing connection|Failed to get screenshot|Timed out while requesting screenshot'
+# A UI test prints these too when the element it waits for never appears, or a test crashes early,
+# which is a real app or test bug (.github #29), so they count as the launch flake only when no test
+# had started.
+UI_QUERY_RE='CoreSimulatorService connection became invalid|Failed to connect to CoreSimulatorService|Failed to get matching snapshots|Timed out while evaluating UI query|Early unexpected exit, operation never finished bootstrapping'
 TEST_STARTED_RE="Test Case '.*' started|Test .* started\\."
 REAL_TEST_FAILURE_RE="XCTAssert|XCTFail|XCTUnwrap failed|failed: caught error|Restarting after unexpected exit|recorded an issue|✘"
 COMPILE_FAILURE_RE='\*\* BUILD FAILED \*\*|The following build commands failed'

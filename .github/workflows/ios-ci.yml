@@ -88,6 +88,13 @@ on:
         description: A repo's cache folder over this size (GB) is deleted whole before the build, so it cannot fill the disk.
         type: number
         default: 20
+      skip-engine-tests:
+        description: >-
+          Skip running `swift test` for engine-package inside the Mac Xcode job (for repos that
+          already gate engine-package on swift-pure-core-gate.yml). Default false preserves existing
+          behaviour.
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -149,13 +156,12 @@ jobs:
             exit 1
           fi
 
-      # PERSISTENT CACHES (CI efficiency audit, 13 December 2026). actions/checkout cleans the workspace
-      # (git clean -ffdx) on every run, so DerivedData at build/ci, the SwiftPM checkouts inside it and the
-      # engine's .build folder were thrown away each time: every run was a cold build plus a full package
-      # resolve. They now live outside the workspace, one folder per repo (each repo has one Xcode runner,
-      # so one job at a time uses a folder). Xcode 26+ compilation caching is switched on with its store in
-      # the same folder, so even a run that has to rebuild reuses unchanged compilations. A folder over
-      # cache-cap-gb is deleted whole first. To fall back: persistent-caches: false.
+      # PERSISTENT CACHES (CI efficiency audit, 13 December 2026; Swift-version scoping and
+      # Package.resolved invalidation via tools/ios/prepare-xcode-cache.sh). actions/checkout cleans
+      # the workspace (git clean -ffdx) on every run, so DerivedData, SourcePackages and engine-build
+      # live outside the workspace, scoped per repo AND Swift toolchain version. Changes to
+      # Package.resolved cleanly clear SourcePackages, DerivedData and engine-build while keeping
+      # disk usage under cache-cap-gb. To fall back: persistent-caches: false.
       - name: Prepare the persistent build caches
         id: cache
         timeout-minutes: 5
@@ -166,22 +172,17 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$ENABLED" != "true" ]; then echo "dir=" >> "$GITHUB_OUTPUT"; echo "Persistent caches off."; exit 0; fi
-          dir="${ROOT:-$HOME/Library/Caches/frazzled-ci}/${GITHUB_REPOSITORY#*/}"
-          mkdir -p "$dir"
-          kb=$(du -sk "$dir" | cut -f1)
-          if [ "$kb" -gt $(( CAP_GB * 1024 * 1024 )) ]; then
-            echo "::notice::$dir is $(( kb / 1024 / 1024 )) GB, over the ${CAP_GB} GB cap; starting it afresh."
-            rm -rf "${dir:?}" && mkdir -p "$dir"
-          fi
-          echo "dir=$dir" >> "$GITHUB_OUTPUT"
-          echo "Build caches: $dir ($(( kb / 1024 )) MB)"
+          args=(--project "$PROJECT" --engine-package "$ENGINE_PACKAGE" --cap-gb "$CAP_GB")
+          [ -n "$ROOT" ] && args+=(--cache-root "$ROOT")
+          bash "$RUNNER_TEMP/frazzled-openspec-tools/tools/ios/prepare-xcode-cache.sh" "${args[@]}"
 
       # One step, so one wait for the lock. The app tests run on this repo's own erased CI simulator,
-      # by UDID, and are retried once only on the simulator launch-failure signature.
+      # by UDID, and are retried once only on the simulator launch/boot-failure signature.
       - name: Engine and app tests (under the host build lock)
         timeout-minutes: 90
         env:
           CACHE_DIR: ${{ steps.cache.outputs.dir }}
+          SKIP_ENGINE_TESTS: ${{ inputs.skip-engine-tests }}
         run: |
           set -euo pipefail
           export IOS_TOOLS="$RUNNER_TEMP/frazzled-openspec-tools/tools/ios"
@@ -192,9 +193,13 @@ jobs:
           fi
           bash "$IOS_TOOLS/with-build-lock.sh" --label "${GITHUB_REPOSITORY#*/} CI" -- bash -c '
             set -euo pipefail
-            # SWIFT_ARGS and XCODE_CACHE_ARGS are built above from a path with no spaces; split on purpose.
-            # shellcheck disable=SC2086
-            swift test --package-path "$ENGINE_PACKAGE" $SWIFT_ARGS
+            if [ "${SKIP_ENGINE_TESTS:-false}" != "true" ]; then
+              # SWIFT_ARGS and XCODE_CACHE_ARGS are built above from a path with no spaces; split on purpose.
+              # shellcheck disable=SC2086
+              swift test --package-path "$ENGINE_PACKAGE" $SWIFT_ARGS
+            else
+              echo "Skipping engine swift test inside ios-ci (skip-engine-tests: true)."
+            fi
             udid=$(bash "$IOS_TOOLS/ci-sim.sh" preboot "$SIMULATOR" | tail -n1)
             # shellcheck disable=SC2086
             bash "$IOS_TOOLS/retry-test-on-launch-failure.sh" "$udid" \

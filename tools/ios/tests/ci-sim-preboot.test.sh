@@ -70,7 +70,9 @@ case "\$*" in
       exit 148
     fi
     echo "$NEW_UDID" ;;
-  "simctl bootstatus "*) if [ -e "$T/hang" ]; then echo "\$\$" >> "$T/hung"; exec sleep 30; fi ;;
+  "simctl bootstatus "*)
+    if [ -e "$T/hang" ]; then echo "\$\$" >> "$T/hung"; exec sleep 30; fi
+    if [ -e "$T/hang_once" ]; then rm -f "$T/hang_once"; echo "\$\$" >> "$T/hung"; exec sleep 30; fi ;;
 esac
 exit 0
 SHIM
@@ -198,6 +200,18 @@ want="simctl shutdown $INCOMPAT|simctl delete $INCOMPAT|simctl shutdown $GONE|si
 if [ "$RC" -eq 0 ] && [ "$(calls_for)" = "$want" ] && [ "$(last_line)" = "$NEW_UDID" ]; then
   ok "the CI device on an incompatible or unavailable runtime is recreated; other devices untouched"
 else bad "stale runtime: rc $RC, calls $(calls_for)"; fi
+
+# 12. A transient boot timeout on the first attempt is retried once (shutdown, erase, boot, bootstatus)
+# and recovers cleanly.
+runtimes_json "$PRO17" "$PRO17 $PRO18"
+touch "$T/hang_once"
+run_preboot '{"devices":{}}' GITHUB_REPOSITORY=Frazzled-Productions/roast-conductor CI_SIM_BOOT_TIMEOUT=2
+rm -f "$T/hang_once"
+if [ "$RC" -eq 0 ] && [ "$(last_line)" = "$NEW_UDID" ] \
+   && [ "$(grep -c "^simctl bootstatus $NEW_UDID -b$" "$T/calls")" -eq 2 ] \
+   && grep -q "::warning::.*retrying once" "$T/err"; then
+  ok "transient boot timeout recovers on the single clean retry"
+else bad "transient boot retry: rc $RC, calls $(calls_for), stderr $(tr '\n' '|' < "$T/err")"; fi
 
 echo
 if [ "$FAIL" -ne 0 ]; then echo "$PASS passed, $FAIL FAILED"; exit 1; fi

@@ -52,18 +52,49 @@ jobs:
   koinori-web and ops (checked 2026-10-23); the iOS apps call it too from ops #345 (`ios-ci.yml` no
   longer scans em dashes).
 - **`ios-ci.yml`** - CI for the quick iOS apps (`workflow_call`), on the caller's self-hosted Mac
-  runner: XcodeGen project check, then one step under the host build lock (ops
-  `scripts/build-lock.sh`; a warning and no lock when it is missing) with the engine package tests and
-  the app tests on the repo's own CI simulator (created if missing, erased and booted; named by
-  `ci-simulator-name`, default the repo name in PascalCase plus `-CI-iPhone`), with
-  `-test-timeouts-enabled YES` and one retry only on the simulator launch failure. A reap of the job's
+  runner: XcodeGen project check, repo- and Swift-version-scoped persistent build caches
+  (`tools/ios/prepare-xcode-cache.sh`: `DerivedData`, `SourcePackages` via
+  `-clonedSourcePackagesDirPath`, `engine-build` and `CompilationCache.noindex`, invalidated cleanly
+  when `Package.resolved` changes and capped by `cache-cap-gb`), then one step under the host build
+  lock (ops `scripts/build-lock.sh`; a warning and no lock when it is missing) with the engine
+  package tests (optional `skip-engine-tests: true` when gated by `swift-pure-core-gate.yml`) and
+  the app tests on the repo's own CI simulator (created if missing, erased and booted with one clean
+  boot-timeout retry; named by `ci-simulator-name`, default the repo name in PascalCase plus
+  `-CI-iPhone`), with `-test-timeouts-enabled YES` and one retry only on transient simulator
+  boot/launch infrastructure failures (never hiding real test or build failures). A reap of the job's
   own workspace processes and CI simulator runs before and after. A light Lockfile gate decides
   whether the Lockfile job (every resolved package pinned, resolution leaves `Package.resolved`
   unchanged; with no `Package.resolved`, it fails if the build resolves any remote package) needs the
   Mac. Inputs: `project`, `scheme`, `engine-package`, optional `simulator` (device
   model, `iPhone 18 Pro`), `ci-simulator-name`, `test-time-allowance` (120 s), `lockfile` (on),
+  `persistent-caches` (on), `cache-root`, `cache-cap-gb` (20), `skip-engine-tests` (off),
   `runs-on`, `timeout-minutes` (100, which covers up to 60 minutes waiting for the lock).
   Used by Loop Year and Roast Conductor.
+- **`swift-pure-core-gate.yml`** - fast PR gate (`workflow_call`, `<60s` warm feedback) for
+  pure-Swift core/engine packages, run on the organisation's light pool or GitHub-hosted Linux
+  runners without touching Mac Xcode runners or the host build lock. Separates
+  `swift build --build-tests` from `swift test --skip-build` so timing ceilings measure actual test
+  runtime rather than cold compilation, and optionally times an invariant/property test subset on
+  its own ceiling, excluding it from the main run (`tools/ios/swift_pure_core_gate.py`). Uses Swift-version- and
+  `Package.resolved`-scoped persistent scratch caching under `<cache-root>/.pure-core/<repo>/` on self-hosted runners and `actions/cache` on
+  GitHub-hosted runners. Inputs: `package-path` (required), optional `job-name`, `filter`,
+  `invariant-filter`, `max-test-seconds` (60), `invariant-max-seconds` (30), `strict-timing` (on),
+  `parallel` (on), `swift-test-args`, `persistent-cache` (on), `cache-root`, `cache-cap-gb` (10),
+  `runs-on`, `timeout-minutes` (15). Outputs: `build-seconds`, `test-seconds`, `invariant-seconds`.
+- **`visual-evidence.yml`** - lightweight UI PR gate and screenshot artefact helper (`workflow_call`)
+  on the light route (`tools/ci/visual_evidence.py`). On UI PRs (matched against `ui-paths` globs or
+  default iOS + web UI paths, plus optional opt-in label `visual-evidence`), either validates and
+  uploads a local `evidence-dir` (rejecting symlinks and corrupt headers, checking optional
+  light/dark and screen-size coverage, generating `manifest.json` and an inspectable `index.html`
+  gallery) or verifies that the PR has a `visual-evidence*` artefact on its head SHA or a
+  `## Visual evidence` section in the PR body (screenshots or `no-visual-change: <reason>`),
+  posting one sticky PR comment (`<!-- visual-evidence -->`) for Reviewer and Fraser. Inputs:
+  optional `ui-paths`, `opt-in-label`, `evidence-dir`, `artifact-prefix`, `retention-days` (14),
+  `min-screenshots` (1), `require-appearances`, `require-sizes`, `warn-only` (false), `force`
+  (false), `post-comment` (true), `runs-on`. Caller needs `contents: read`, `actions: read`,
+  and `edited` in `pull_request.types`. Grant `pull-requests: write` only for comments.
+  When strict checks depend on a fresh upload, put both jobs in the same caller workflow
+  and set `needs: [screenshots]` on the gate, using the upload job ID in place of `screenshots`.
 - **`ios-testflight.yml`** - archive and upload to TestFlight (`workflow_call`): the Release
   RevenueCat key copied in and removed afterwards, then the engine tests and the app's own
   `tools/release/testflight.sh` in one step under the host build lock, with a reap before and after.
@@ -188,15 +219,108 @@ never written is "not connected". Its cron asks for every 3 hours, but GitHub de
 to 5 hours, so it is a coarse alarm. Logic and tests: `tools/liveness/`. Runbook:
 `ops/runbooks/command-centre.md`.
 
+## Reusable composite actions (`actions/`)
+Callers with custom jobs (such as Koinori's multi-job Mac CI or Playwright visual suites) can drop
+in composite actions at `@v1` without migrating their whole workflow:
+- **`Frazzled-Productions/.github/actions/mac-xcode-cache@v1`** (`tools/ios/prepare-xcode-cache.sh`) -
+  prepares repo- and Swift-version-scoped `DerivedData`, SwiftPM `SourcePackages`
+  (`-clonedSourcePackagesDirPath`), `engine-build` and `CompilationCache.noindex` outside the
+  workspace, clears `SourcePackages`, `DerivedData` and `engine-build` when `Package.resolved`
+  changes, and prunes obsolete Swift toolchains before enforcing `cap-gb`. Outputs: `cache-dir`,
+  `derived-data-path`, `source-packages-path`, `engine-build-path`, `compilation-cache-path`,
+  `swift-version`, `lockfile-hash`, `invalidated`, `xcodebuild-cache-args`, `swift-cache-args`.
+- **`Frazzled-Productions/.github/actions/mac-xcode-sim-test@v1`** (`tools/ios/run-sim-tests.sh`) -
+  runs `xcodebuild test` against the repo's dedicated CI simulator with pre/post process reap,
+  optional host build lock (`with-build-lock.sh`), cache paths from `mac-xcode-cache`, one clean
+  boot-timeout retry in `ci-sim.sh preboot` and one clean retry for transient simulator
+  boot/launch infrastructure timeouts (never retrying real test assertions, crashes or build
+  errors).
+- **`Frazzled-Productions/.github/actions/visual-evidence@v1`** (`tools/ci/visual_evidence.py`) -
+  validates a folder of Simulator or browser screenshots (PNG, JPEG or WebP header check, symlink
+  rejection, optional `require-appearances: light,dark` and `require-sizes: mobile,desktop`
+  coverage), builds `manifest.json` and a self-contained `index.html` gallery, uploads the artefact
+  and optionally posts one sticky PR comment with direct links for Reviewer and Fraser.
+
+## Migration guide: fast/slow CI split (100x SDLC)
+Every new input and workflow is additive, so existing callers pinned to `@v1` keep working with zero
+changes when the tag moves. The first ios-ci build will be cold as caches move from
+`<repo>/` to `<repo>/<swift-slug>/`. Old flat cache directories remain until the cap triggers pruning. Adopt the fast/slow split per repo in three steps:
+
+### 1. Required-check split and GitHub Merge Queue pattern
+Separate **fast PR gates** (every push, including drafts; `<60s` on light / hosted Linux runners)
+from **slow Mac Xcode and full integration gates** (ready PRs, `merge_group` and `push` to `main`):
+
+| Layer | Trigger | Runners | Recommended checks |
+|---|---|---|---|
+| Fast PR gates | `pull_request` (`opened`, `edited`, `synchronize`, `reopened`, `labeled`) | Light pool (`LIGHT_RUNNER`) / `ubuntu-latest` | `em-dash-check.yml`, `secret-scan.yml`, `context-budget.yml`, `test-integrity.yml`, `openspec-required.yml`, `openspec-overlap.yml`, `swift-pure-core-gate.yml`, `visual-evidence.yml` |
+| Slow / ready-PR & Merge Queue gates | `pull_request` (`ready_for_review` + non-draft), `merge_group`, `push` (`main`) | Self-hosted Mac Xcode runner (`["self-hosted", "macOS", "ARM64"]`) or hosted Playwright/e2e | `ios-ci.yml` (or custom Mac job with `actions/mac-xcode-cache` + `actions/mac-xcode-sim-test`), full e2e / visual screenshot capture (`actions/visual-evidence`) |
+
+When enabling **GitHub Merge Queue** on a repo:
+1. Add `merge_group:` to the `on:` block of both the fast and slow workflows so GitHub receives all
+   required check contexts on queued merge commits (`merge_group` always runs the full Mac Xcode
+   build, never skipping for draft status).
+2. Keep fast gates required on every PR push (drafts get instant `<60s` pure-core and hygiene
+   feedback without touching the Mac build lock).
+3. Keep the slow Mac Xcode check (`Engine and app tests / Engine and app tests`) required for merge
+   so a PR only enters the merge queue once ready and green, and `merge_group` validates the final
+   combined tree before landing on `main`.
+
+### 2. Per-repo rollout snippets
+
+**`roast-conductor` and `loop-year` (`ios-ci.yml` callers)**
+1. Add a fast `pure-core` job in `.github/workflows/ci.yml` that runs on every push (including
+   drafts), with no dependency on the ready-PR debounce gate:
+   ```yaml
+   pure-core:
+     name: Pure-core Swift tests
+     uses: Frazzled-Productions/.github/.github/workflows/swift-pure-core-gate.yml@v1
+     with:
+       package-path: RoastEngine # or LoopYearEngine
+       max-test-seconds: 60
+   ```
+2. Existing `ios-ci.yml` calls automatically gain Swift-version cache scoping, `Package.resolved`
+   invalidation and simulator boot-timeout retry once `@v1` moves. Once `Pure-core Swift tests` is
+   a required check, optionally pass `skip-engine-tests: true` to `ios-ci.yml` so the Mac runner
+   spends its locked slot on XcodeGen and simulator app tests only.
+3. Add `.github/workflows/visual-evidence.yml` calling `visual-evidence.yml@v1` with
+   `warn-only: true` first, then switch to `warn-only: false` once UI PRs routinely upload
+   Simulator screenshots via `actions/visual-evidence@v1` or attach proof under `## Visual evidence`.
+
+**`koinori` (custom Mac Xcode CI)**
+1. Replace inline DerivedData / SourcePackages setup in `.github/workflows/ci.yml` with
+   `Frazzled-Productions/.github/actions/mac-xcode-cache@v1` (`project: Koinori/Koinori.xcodeproj`),
+   passing its `derived-data-path`, `source-packages-path` and `compilation-cache-path` outputs to
+   `Frazzled-Productions/.github/actions/mac-xcode-sim-test@v1`.
+2. In the UI smoke / UI test job, upload captured Simulator screenshots using
+   `Frazzled-Productions/.github/actions/visual-evidence@v1` (`artifact-name: visual-evidence-ios`,
+   `require-appearances: light,dark`, `post-comment: true`).
+3. Pair with `visual-evidence.yml@v1` (`warn-only: true` initially) on PRs, and wire any extracted
+   pure-Swift core package to `swift-pure-core-gate.yml@v1` (note: `KoinoriMorph` links a macOS
+   xcframework binary target, so run it on `runs-on: '["light"]'` rather than Linux).
+
+**`koinori-web`, `poke-memory` and `website` (web repos)**
+1. Inside Playwright or browser visual jobs (for example `poke-memory`'s `visual-regression.yml`,
+   or new screenshot smoke steps in `koinori-web` and `website`), drop in
+   `Frazzled-Productions/.github/actions/visual-evidence@v1` with
+   `require-appearances: light,dark` and `require-sizes: mobile,desktop` so every UI PR gets an
+   inspectable gallery artefact and sticky PR comment.
+2. Add a thin `.github/workflows/visual-evidence.yml` calling `visual-evidence.yml@v1`
+   (`warn-only: true` during trial, then `false`) with repo-specific `ui-paths` if needed.
+3. `koinori-web` already calls `ci.yml@v1`; `website` can optionally migrate its lint/typecheck/
+   test/build jobs to `ci.yml@v1` after verifying `.nvmrc` parity.
+
 ## Self-test and releasing
-`self-test.yml` runs actionlint and zizmor on every PR and on main (GitHub-hosted Ubuntu, never the
-Mac runner: this repo is public), plus `test-integrity` on this repo's own PRs in warn-only mode, the
-OpenSpec tools' unit tests (with the pinned `openspec` binary), and the
+`self-test.yml` runs actionlint and zizmor (over both `.github/workflows/` and `actions/`) on every
+PR and on main (GitHub-hosted Ubuntu, never the Mac runner: this repo is public), plus
+`test-integrity` and `visual-evidence` on this repo's own PRs in warn-only mode, the unit tests of
+`tools/` (OpenSpec tools with the pinned `openspec` binary, `swift_pure_core_gate.py`,
+`visual_evidence.py`, liveness, and workflow structure/shape guards), and the
 `openspec-changed-files`, `openspec-overlap` and `openspec-required`
 (warn-only, its "adopt OpenSpec first" result checked) workflows against this repo, proving the tools
-fetch. `Context budget` checks this repo's own `.github/context-budget.txt`. From ops #345 it also
-runs the `tools/ios` and `tools/ci` script tests with shellcheck, and calls `em-dash-check` with no
-`runs-on`, a raw label and a JSON string, proving each routing form starts.
+fetch. `Context budget` checks this repo's own `.github/context-budget.txt`. It also runs the
+`tools/ios` and `tools/ci` script tests (`prepare-xcode-cache`, `run-sim-tests`, `ci-sim`, `retry`,
+`with-build-lock`, `gitleaks-install`, `openspec-install`) with shellcheck, and calls
+`em-dash-check` with no `runs-on`, a raw label and a JSON string, proving each routing form starts.
 
 `main` is protected by a repo ruleset: changes land by PR only, and `actionlint and zizmor` plus
 `Test integrity / Test integrity` must pass (admins can bypass only through a PR).

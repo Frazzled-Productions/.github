@@ -37,6 +37,12 @@ XCODE_JOBS = {
     ("ios-testflight.yml", "upload"): 60,
 }
 LIGHT_JOBS = {("ios-ci.yml", "lockfile-gate")}
+LIGHT_FLEX_RUNNER = (
+    "${{ inputs.runs-on == '' && fromJSON(vars.LIGHT_RUNNER || '\"ubuntu-latest\"') "
+    "|| (startsWith(inputs.runs-on, '[') || startsWith(inputs.runs-on, '\"')) "
+    "&& fromJSON(inputs.runs-on) || inputs.runs-on }}"
+)
+FAST_SWIFT_JOBS = {("swift-pure-core-gate.yml", "pure-core")}
 XCODE_WORK = re.compile(r"xcodebuild|swift test|lockfile-check\.sh|RELEASE_SCRIPT")
 # A command runs through the wrapper when the wrapper is what it starts (`bash ".../with-build-lock.sh"
 # ... -- <work>`), so a second Xcode command after it, or a comment naming it, does not count.
@@ -126,6 +132,24 @@ def violations(name, wf):
             job = jobs.get(job_id) or {}
             if job.get("runs-on") != LIGHT_RUNNER:
                 out.append(f"{name} {job_id}: runs-on is {job.get('runs-on')!r}, not the light route")
+    if name == "ios-ci.yml":
+        test_runs = "\n".join(str(s.get("run") or "") for s in (jobs.get("test") or {}).get("steps") or [])
+        if "prepare-xcode-cache.sh" not in test_runs:
+            out.append("ios-ci.yml test: does not prepare persistent caches via prepare-xcode-cache.sh")
+    for wf_name, job_id in FAST_SWIFT_JOBS:
+        if wf_name != name:
+            continue
+        job = jobs.get(job_id)
+        if job is None:
+            out.append(f"{name} {job_id}: missing")
+            continue
+        if job.get("runs-on") != LIGHT_FLEX_RUNNER:
+            out.append(f"{name} {job_id}: runs-on is {job.get('runs-on')!r}, not the light route")
+        if (inputs.get("runs-on") or {}).get("default") != "":
+            out.append(f"{name} {job_id}: runs-on input must default to '' (never the Mac Xcode runner)")
+        all_runs = "\n".join(str(s.get("run") or "") for s in (job.get("steps") or []))
+        if "xcodebuild" in all_runs or "with-build-lock.sh" in all_runs:
+            out.append(f"{name} {job_id}: fast pure-core gate must not run xcodebuild or take the Xcode build lock")
     return out
 
 
@@ -143,6 +167,9 @@ class RealWorkflows(unittest.TestCase):
     def test_ios_testflight(self):
         self.assertEqual(violations("ios-testflight.yml", load("ios-testflight.yml")), [])
 
+    def test_swift_pure_core_gate(self):
+        self.assertEqual(violations("swift-pure-core-gate.yml", load("swift-pure-core-gate.yml")), [])
+
 
 class Mutations(unittest.TestCase):
     """Each check catches the edit it exists for."""
@@ -150,6 +177,7 @@ class Mutations(unittest.TestCase):
     def setUp(self):
         self.ci = copy.deepcopy(load("ios-ci.yml"))
         self.tf = copy.deepcopy(load("ios-testflight.yml"))
+        self.pure = copy.deepcopy(load("swift-pure-core-gate.yml"))
 
     def assertCaught(self, name, wf, text):
         found = violations(name, wf)
@@ -209,6 +237,20 @@ class Mutations(unittest.TestCase):
     def test_lockfile_gate_on_the_xcode_runner(self):
         self.ci["jobs"]["lockfile-gate"]["runs-on"] = CALLER_RUNNER
         self.assertCaught("ios-ci.yml", self.ci, "lockfile-gate: runs-on is")
+
+    def test_ios_ci_drops_prepare_xcode_cache(self):
+        job = self.ci["jobs"]["test"]
+        step = job["steps"][step_index(job, "prepare-xcode-cache")]
+        step["run"] = "echo dir= >> \"$GITHUB_OUTPUT\""
+        self.assertCaught("ios-ci.yml", self.ci, "prepare-xcode-cache.sh")
+
+    def test_pure_core_gate_moved_to_xcode_runner(self):
+        self.pure["jobs"]["pure-core"]["runs-on"] = CALLER_RUNNER
+        self.assertCaught("swift-pure-core-gate.yml", self.pure, "pure-core: runs-on is")
+
+    def test_pure_core_gate_takes_xcode_build_lock(self):
+        self.pure["jobs"]["pure-core"]["steps"].append({"name": "Bad", "run": "with-build-lock.sh -- xcodebuild test"})
+        self.assertCaught("swift-pure-core-gate.yml", self.pure, "must not run xcodebuild or take the Xcode build lock")
 
 
 if __name__ == "__main__":

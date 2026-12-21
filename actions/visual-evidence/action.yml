@@ -1,0 +1,98 @@
+name: Visual UI evidence upload and validation
+description: >-
+  Validate Simulator or browser screenshots (rejecting symlinks and corrupt images, recording
+  dimensions and light/dark/size coverage), generate manifest.json and an inspectable index.html
+  gallery, upload the workflow artefact and optionally update a sticky PR comment.
+
+inputs:
+  evidence-dir:
+    description: Folder containing captured PNG, JPEG or WebP screenshots.
+    required: true
+  artifact-name:
+    description: Workflow artefact name (start with visual-evidence to pair with visual-evidence.yml).
+    required: false
+    default: visual-evidence
+  retention-days:
+    description: Artefact retention in days.
+    required: false
+    default: '14'
+  min-screenshots:
+    description: Minimum number of valid screenshots required.
+    required: false
+    default: '1'
+  require-appearances:
+    description: Optional comma-separated appearances required in paths (e.g. light,dark).
+    required: false
+    default: ''
+  require-sizes:
+    description: Optional comma-separated screen sizes/viewports required in paths (e.g. mobile,desktop or compact,regular).
+    required: false
+    default: ''
+  warn-only:
+    description: Report validation findings as warnings without failing the step.
+    required: false
+    default: 'false'
+  post-comment:
+    description: "Post or update a sticky PR comment with the screenshot table and run link (needs pull-requests: write)."
+    required: false
+    default: 'false'
+  pr-number:
+    description: PR number for the sticky comment (defaults to github.event.pull_request.number).
+    required: false
+    default: ''
+  github-token:
+    description: Token for updating the sticky PR comment when post-comment is true.
+    required: false
+    default: ''
+
+outputs:
+  screenshot-count:
+    description: Number of valid screenshots found.
+    value: ${{ steps.validate.outputs.screenshot-count }}
+  appearances:
+    description: Comma-separated appearances detected (e.g. dark,light).
+    value: ${{ steps.validate.outputs.appearances }}
+  sizes:
+    description: Comma-separated size/viewport tags detected.
+    value: ${{ steps.validate.outputs.sizes }}
+  valid:
+    description: "'true' if all validation rules passed, else 'false'."
+    value: ${{ steps.validate.outputs.valid }}
+
+runs:
+  using: composite
+  steps:
+    - id: validate
+      name: Validate visual screenshots and build gallery
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        INPUT_DIR: ${{ inputs.evidence-dir }}
+        INPUT_ARTIFACT_NAME: ${{ inputs.artifact-name }}
+        INPUT_MIN_SCREENSHOTS: ${{ inputs.min-screenshots }}
+        INPUT_REQUIRE_APPEARANCES: ${{ inputs.require-appearances }}
+        INPUT_REQUIRE_SIZES: ${{ inputs.require-sizes }}
+        INPUT_WARN_ONLY: ${{ inputs.warn-only }}
+        INPUT_POST_COMMENT: ${{ inputs.post-comment }}
+        INPUT_PR_NUMBER: ${{ inputs.pr-number || github.event.pull_request.number }}
+        GITHUB_TOKEN: ${{ inputs.github-token || github.token }}
+      run: |
+        set -euo pipefail
+        python3 "$ACTION_PATH/../../tools/ci/visual_evidence.py" validate \
+          --dir "$INPUT_DIR" \
+          --artifact-name "$INPUT_ARTIFACT_NAME" \
+          --min-screenshots "$INPUT_MIN_SCREENSHOTS" \
+          --require-appearances "$INPUT_REQUIRE_APPEARANCES" \
+          --require-sizes "$INPUT_REQUIRE_SIZES" \
+          --warn-only "$INPUT_WARN_ONLY" \
+          --post-comment "$INPUT_POST_COMMENT" \
+          --pr-number "$INPUT_PR_NUMBER"
+
+    - name: Upload visual evidence artefact
+      if: ${{ success() && steps.validate.outputs.valid == 'true' && steps.validate.outputs.screenshot-count != '0' && steps.validate.outputs.screenshot-count != '' }}
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: ${{ inputs.artifact-name }}
+        path: ${{ inputs.evidence-dir }}
+        retention-days: ${{ inputs.retention-days }}
+        if-no-files-found: error

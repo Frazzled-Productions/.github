@@ -117,6 +117,34 @@ scenario "$LAUNCH" 65 "$LAUNCH" 65 "Test run passed" 0
 if [ "$RC" -eq 65 ] && [ "$ATTEMPTS" -eq 2 ]; then ok "two launch failures: stops after the second attempt"
 else bad "launch flake twice: rc $RC, attempts $ATTEMPTS (one retry only)"; fi
 
+# Transient simulator boot and CoreSimulator infrastructure timeouts retry once, never hiding real failures.
+for infra in "Timed out waiting for simulator to boot" \
+             "Unable to boot the Simulator" \
+             "CoreSimulatorService connection became invalid"; do
+  scenario "$infra" 65 "Test run passed" 0
+  if [ "$RC" -eq 0 ] && [ "$ATTEMPTS" -eq 2 ]; then ok "transient infra timeout '$infra': retried once, then green"
+  else bad "transient infra '$infra': rc $RC, attempts $ATTEMPTS"; fi
+
+  scenario "$infra
+$ASSERT" 65 "Test run passed" 0
+  if [ "$RC" -eq 65 ] && [ "$ATTEMPTS" -eq 1 ]; then ok "infra timeout plus XCTAssert: fails at once, no retry"
+  else bad "infra plus assertion '$infra': rc $RC, attempts $ATTEMPTS"; fi
+done
+
+scenario "Early unexpected exit, operation never finished bootstrapping" 65 "Test run passed" 0
+if [ "$RC" -eq 0 ] && [ "$ATTEMPTS" -eq 2 ]; then ok "pre-test bootstrap flake before any test started: retried once"
+else bad "pre-test bootstrap flake: rc $RC, attempts $ATTEMPTS"; fi
+
+scenario "Test Case '-[RoastConductorTests.FooTests testBar]' started.
+Early unexpected exit, operation never finished bootstrapping" 65 "Test run passed" 0
+if [ "$RC" -eq 65 ] && [ "$ATTEMPTS" -eq 1 ]; then ok "bootstrap exit after a test started: real crash, no retry"
+else bad "post-start bootstrap exit: rc $RC, attempts $ATTEMPTS"; fi
+
+scenario "Test Case '-[Foo testBar]' started.
+CoreSimulatorService connection became invalid" 65 "Test run passed" 0
+if [ "$RC" -eq 65 ] && [ "$ATTEMPTS" -eq 1 ]; then ok "post-start disconnect fails immediately"
+else bad "post-start disconnect retried"; fi
+
 echo
 if [ "$FAIL" -ne 0 ]; then echo "$PASS passed, $FAIL FAILED"; exit 1; fi
 echo "$PASS passed"

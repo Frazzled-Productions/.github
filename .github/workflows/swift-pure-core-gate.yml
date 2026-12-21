@@ -175,7 +175,7 @@ jobs:
             --invariant-max-seconds "$INVARIANT_MAX_SECONDS" \
             --strict-timing "$STRICT_TIMING" \
             --parallel "$PARALLEL" \
-            --extra-args "$SWIFT_TEST_ARGS" \
+            --extra-args="$SWIFT_TEST_ARGS" \
             --persistent-cache "$PERSISTENT_CACHE" \
             --cache-root "$CACHE_ROOT" \
             --cache-cap-gb "$CACHE_CAP_GB"

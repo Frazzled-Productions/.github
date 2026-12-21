@@ -335,7 +335,7 @@ def render_validate_markdown(entries, errors, artifact_name="", run_url="", warn
 
 def path_matches_globs(path, globs):
     """Match a repo-relative path against simple glob patterns including '**/'."""
-    norm = path.lstrip("./")
+    norm = path[2:] if path.startswith("./") else path
     for pattern in globs:
         p = pattern.strip()
         if not p:
@@ -403,23 +403,30 @@ def find_head_artifacts(repo, head_sha, prefix, token, api_url="https://api.gith
     if not token or not repo or not head_sha:
         return []
     found = []
-    try:
-        data = github_api("GET", f"{api_url}/repos/{repo}/actions/artifacts?per_page=100", token) or {}
-    except Exception as exc:
-        print(f"::warning::Could not query workflow artefacts: {exc}")
-        return []
-    for art in data.get("artifacts", []):
-        if art.get("expired"):
-            continue
-        name = art.get("name") or ""
-        wrun = art.get("workflow_run") or {}
-        if wrun.get("head_sha") == head_sha and name.startswith(prefix):
-            found.append({
-                "id": art.get("id"),
-                "name": name,
-                "size_in_bytes": art.get("size_in_bytes", 0),
-                "run_id": wrun.get("id"),
-            })
+    page = 1
+    while True:
+        url = f"{api_url}/repos/{repo}/actions/artifacts?per_page=100&page={page}"
+        try:
+            data = github_api("GET", url, token) or {}
+        except Exception as exc:
+            print(f"::warning::Could not query workflow artefacts: {exc}")
+            break
+        batch = data.get("artifacts", [])
+        for art in batch:
+            if art.get("expired"):
+                continue
+            name = art.get("name") or ""
+            wrun = art.get("workflow_run") or {}
+            if wrun.get("head_sha") == head_sha and name.startswith(prefix):
+                found.append({
+                    "id": art.get("id"),
+                    "name": name,
+                    "size_in_bytes": art.get("size_in_bytes", 0),
+                    "run_id": wrun.get("id"),
+                })
+        if found or len(batch) < 100:
+            break
+        page += 1
     return found
 
 

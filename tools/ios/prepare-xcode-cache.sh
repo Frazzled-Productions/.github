@@ -132,6 +132,7 @@ total_kb=$(du -sk "$repo_dir" | cut -f1)
 if [ "$total_kb" -gt "$cap_kb" ]; then
   for sibling in "$repo_dir"/*; do
     [ -d "$sibling" ] || continue
+    [ "$sibling" != "$repo_dir/pure-core" ] || continue  # Legacy light runner cache
     if [ "$(basename "$sibling")" != "$swift_slug" ]; then
       echo "::notice::Pruning obsolete Swift toolchain cache folder $sibling to stay under the ${cap_gb} GB cap."
       rm -rf "${sibling:?}"

@@ -140,6 +140,11 @@ Early unexpected exit, operation never finished bootstrapping" 65 "Test run pass
 if [ "$RC" -eq 65 ] && [ "$ATTEMPTS" -eq 1 ]; then ok "bootstrap exit after a test started: real crash, no retry"
 else bad "post-start bootstrap exit: rc $RC, attempts $ATTEMPTS"; fi
 
+scenario "Test Case '-[Foo testBar]' started.
+CoreSimulatorService connection became invalid" 65 "Test run passed" 0
+if [ "$RC" -eq 65 ] && [ "$ATTEMPTS" -eq 1 ]; then ok "post-start disconnect fails immediately"
+else bad "post-start disconnect retried"; fi
+
 echo
 if [ "$FAIL" -ne 0 ]; then echo "$PASS passed, $FAIL FAILED"; exit 1; fi
 echo "$PASS passed"

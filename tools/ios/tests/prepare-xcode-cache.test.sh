@@ -99,6 +99,8 @@ else
   bad "missing lockfile: rc=$RC hash=$(get_out lockfile-hash)"
 fi
 
+mkdir -p "$T/cache/demo-app/pure-core"
+touch "$T/cache/demo-app/pure-core/live"
 # 6. Disk-cap enforcement prunes obsolete Swift-version folders first.
 # Use a stub `du` returning > 1 GB so we do not write gigabytes on disk in a unit test.
 cat > "$T/bin/du" <<'SHIM'
@@ -121,6 +123,21 @@ if [ "$RC" -eq 0 ] && [ ! -d "$DIR1" ] && [ -d "$DIR2" ]; then
   ok "disk-cap pruning removes obsolete Swift-version folders while keeping the active cache"
 else
   bad "disk-cap pruning: rc=$RC dir1_exists=$([ -d "$DIR1" ] && echo yes || echo no) dir2_exists=$([ -d "$DIR2" ] && echo yes || echo no)"
+fi
+
+printf '#!/bin/bash\nprintf "2097152\\tcache\\n"\n' > "$T/bin/du"
+touch "$DIR2/stale"
+(
+  cd "$T/work" && \
+  PATH="$T/bin:$PATH" GITHUB_OUTPUT="$T/gh_out" GITHUB_REPOSITORY="Frazzled-Productions/demo-app" \
+  FAKE_SWIFT_VERSION="swift-driver version: 1.130 Apple Swift version 6.3.0 (swiftlang-6.3.0.1 clang-1800.0.1)" \
+  bash "$SCRIPT" --cache-root "$T/cache" --cap-gb 1 --project Demo.xcodeproj --engine-package DemoEngine
+) > "$T/stdout" 2>&1
+RC=$?
+if [ "$RC" -eq 0 ] && [ ! -f "$DIR2/stale" ] && [ -d "$DIR2/SourcePackages" ] && [ -f "$T/cache/demo-app/pure-core/live" ]; then
+  ok "over-cap active folder rebuilt without removing pure-core"
+else
+  bad "active cache reset or pure-core preservation failed"
 fi
 
 echo

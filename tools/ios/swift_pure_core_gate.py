@@ -9,6 +9,8 @@ compilation, while optionally timing an invariant/property test subset on its ow
 Tests: tools/ios/test_swift_pure_core_gate.py.
 """
 import argparse
+import contextlib
+import fcntl
 import hashlib
 import os
 import pathlib
@@ -71,38 +73,25 @@ def dir_size_bytes(path):
     return total
 
 
+@contextlib.contextmanager
 def prepare_scratch_cache(cache_root, repo, package_path, swift_slug, lock_hash, cap_gb):
     """Prepare a toolchain- and lockfile-scoped scratch directory outside the workspace."""
     pkg_slug = re.sub(r"[^A-Za-z0-9._-]+", "-", str(package_path).strip("./") or "root")
-    base = pathlib.Path(cache_root) / repo / "pure-core" / pkg_slug
-    active = base / swift_slug
-    active.mkdir(parents=True, exist_ok=True)
-
-    cap_bytes = int(cap_gb) * 1024 * 1024 * 1024
-    if cap_bytes > 0 and dir_size_bytes(base) > cap_bytes:
-        for sibling in sorted(base.iterdir()):
-            if sibling.is_dir() and sibling.name != swift_slug:
-                print(f"::notice::Pruning obsolete pure-core cache {sibling} to stay under {cap_gb} GB.")
-                shutil.rmtree(sibling, ignore_errors=True)
-        if dir_size_bytes(base) > cap_bytes:
-            print(f"::notice::Clearing {active} to stay under the {cap_gb} GB cache cap.")
-            shutil.rmtree(active, ignore_errors=True)
-            active.mkdir(parents=True, exist_ok=True)
-
-    stamp_file = active / ".package-resolved.sha256"
-    invalidated = False
-    if stamp_file.is_file():
-        prev = stamp_file.read_text(encoding="utf-8", errors="replace").strip()
-        if prev != lock_hash:
-            print(
-                f"::notice::Package.resolved changed ({prev[:12]} -> {lock_hash[:12]}); "
-                f"clearing pure-core scratch cache {active}."
-            )
-            shutil.rmtree(active, ignore_errors=True)
-            active.mkdir(parents=True, exist_ok=True)
-            invalidated = True
-    stamp_file.write_text(lock_hash + "\n", encoding="utf-8")
-    return active, invalidated
+    base = pathlib.Path(cache_root) / ".pure-core" / repo / pkg_slug
+    base.mkdir(parents=True, exist_ok=True)
+    # Hold the package lock across pruning, compilation and both --skip-build runs.
+    with (base / ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        active = base / f"{swift_slug}-{lock_hash}"
+        cap_bytes = int(cap_gb) * 1024**3
+        if cap_bytes > 0 and dir_size_bytes(base) > cap_bytes:
+            for sibling in base.glob("swift-*"):
+                if sibling.is_dir() and sibling != active:
+                    shutil.rmtree(sibling)
+            if active.exists() and dir_size_bytes(base) > cap_bytes:
+                shutil.rmtree(active)
+        active.mkdir(exist_ok=True)
+        yield active
 
 
 def parse_extra_args(raw):
@@ -179,10 +168,6 @@ def main(argv=None, clock=time.monotonic):
     ap.add_argument("--repo", default="")
     args = ap.parse_args(argv)
 
-    strict_timing = str(args.strict_timing).lower() == "true"
-    parallel = str(args.parallel).lower() == "true"
-    persistent_cache = str(args.persistent_cache).lower() == "true"
-
     pkg_dir = pathlib.Path(args.package_path)
     if not (pkg_dir / "Package.swift").is_file():
         print(f"::error::No Package.swift found under package-path '{args.package_path}'.")
@@ -204,17 +189,31 @@ def main(argv=None, clock=time.monotonic):
     lock_hash = lockfile_fingerprint(args.package_path)
     print(f"Swift toolchain: {ver_proc.stdout.strip().splitlines()[0]} (slug={swift_slug}, lockfile={lock_hash[:12]})")
 
+    with contextlib.ExitStack() as stack:
+        return run_suite(args, pkg_dir, swift_slug, lock_hash, extra_args, clock, stack)
+
+
+def run_suite(args, pkg_dir, swift_slug, lock_hash, extra_args, clock, stack):
+    strict_timing = str(args.strict_timing).lower() == "true"
+    parallel = str(args.parallel).lower() == "true"
+    persistent_cache = str(args.persistent_cache).lower() == "true"
+
     scratch = args.scratch_path.strip()
     if not scratch and persistent_cache and os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
         repo = args.repo or os.environ.get("GITHUB_REPOSITORY", "local").split("/")[-1]
         root = args.cache_root.strip() or default_cache_root()
-        active, invalidated = prepare_scratch_cache(
+        scratch = str(stack.enter_context(prepare_scratch_cache(
             root, repo, args.package_path, swift_slug, lock_hash, args.cache_cap_gb
-        )
-        scratch = str(active)
-        print(f"Pure-core scratch cache: {scratch} (invalidated={'true' if invalidated else 'false'})")
+        )))
+        print(f"Pure-core scratch cache: {scratch}")
 
+    # Keep test-only options off swift build while sharing the build configuration.
+    config = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    config.add_argument("-c", "--configuration")
+    options, extra_args = config.parse_known_args(extra_args)
     base_flags = ["--package-path", str(pkg_dir)]
+    if options.configuration:
+        base_flags.extend(["-c", options.configuration])
     if scratch:
         base_flags.extend(["--scratch-path", scratch])
 
@@ -239,6 +238,8 @@ def main(argv=None, clock=time.monotonic):
         test_cmd.append("--parallel")
     if args.filter.strip():
         test_cmd.extend(["--filter", args.filter.strip()])
+    if args.invariant_filter.strip():
+        test_cmd.extend(["--skip", args.invariant_filter.strip()])
     test_cmd.extend(extra_args)
 
     rc, test_secs = run_timed(test_cmd, clock=clock)

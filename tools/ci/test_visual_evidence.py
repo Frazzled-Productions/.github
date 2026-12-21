@@ -239,5 +239,31 @@ class PrGateTests(unittest.TestCase):
         self.assertIn("ready for visual review", posted[0][2]["body"])
 
 
+
+class ReviewRegressionTests(unittest.TestCase):
+    def test_hidden_directory(self):
+        self.assertTrue(ve.path_matches_globs("./.storybook/x.css", [".storybook/*"]))
+
+    def test_paginate_past_stale_head(self):
+        def artifact(sha):
+            return {"name": "visual-evidence", "workflow_run": {"head_sha": sha}}
+
+        pages = [{"artifacts": [artifact("old")] * 100}, {"artifacts": [artifact("new")]}]
+        with mock.patch.object(ve, "github_api", side_effect=pages) as api:
+            found = ve.find_head_artifacts("org/repo", "new", "visual", "token")
+            self.assertEqual(len(found), 1)
+            self.assertIn("&page=2", api.call_args.args[1])
+
+    def test_upload_requires_valid_even_in_warning_mode(self):
+        root = pathlib.Path(__file__).resolve().parents[2]
+        for path, step in [("actions/visual-evidence/action.yml", "validate"),
+                           (".github/workflows/visual-evidence.yml", "check")]:
+            source = (root / path).read_text()
+            condition = source.split("uses: actions/upload-artifact")[0].rstrip().splitlines()[-1]
+            self.assertIn(f"success() && steps.{step}.outputs.valid == 'true'", condition)
+            self.assertNotIn("\n  pull-requests: write", source)
+            self.assertNotIn("\n      pull-requests: write", source)
+
+
 if __name__ == "__main__":
     unittest.main()

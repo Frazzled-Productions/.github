@@ -89,7 +89,7 @@ runs:
           --pr-number "$INPUT_PR_NUMBER"
 
     - name: Upload visual evidence artefact
-      if: ${{ !cancelled() && steps.validate.outputs.screenshot-count != '0' && steps.validate.outputs.screenshot-count != '' }}
+      if: ${{ success() && steps.validate.outputs.valid == 'true' && steps.validate.outputs.screenshot-count != '0' && steps.validate.outputs.screenshot-count != '' }}
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: ${{ inputs.artifact-name }}

@@ -76,7 +76,7 @@ class PureCoreGateTests(unittest.TestCase):
     def test_build_test_and_invariant_pass_within_budget(self):
         make_stub_swift(self.bin_dir, self.log)
         rc = self.run_gate(
-            ["--max-test-seconds", "60", "--invariant-filter", "InvariantTests", "--invariant-max-seconds", "30"],
+            ["--extra-args=-c release", "--max-test-seconds", "60", "--invariant-filter", "InvariantTests", "--invariant-max-seconds", "30"],
             # build: 12s, test: 8.5s, invariants: 4.2s
             [0.0, 12.0, 12.0, 20.5, 20.5, 24.7],
         )
@@ -87,6 +87,9 @@ class PureCoreGateTests(unittest.TestCase):
         self.assertIn("test --package-path", calls[2])
         self.assertIn("--skip-build", calls[2])
         self.assertIn("--parallel", calls[2])
+        for call in calls[1:]:
+            self.assertIn("-c release", call)
+        self.assertIn("--skip InvariantTests", calls[2])
         self.assertIn("--filter InvariantTests", calls[3])
 
         outputs = dict(line.split("=", 1) for line in self.out_file.read_text(encoding="utf-8").splitlines())
@@ -116,7 +119,7 @@ class PureCoreGateTests(unittest.TestCase):
         rc = self.run_gate([], [0.0, 3.0, 3.0, 4.0])
         self.assertEqual(rc, 1)
 
-    def test_persistent_cache_invalidates_when_package_resolved_changes(self):
+    def test_persistent_cache_isolates_when_package_resolved_changes(self):
         make_stub_swift(self.bin_dir, self.log)
         self.assertEqual(self.run_gate([], [0.0, 1.0, 1.0, 2.0]), 0)
         cache_dirs = list((self.root / "cache").rglob("swift-6.2.1*"))
@@ -128,10 +131,24 @@ class PureCoreGateTests(unittest.TestCase):
         self.assertEqual(self.run_gate([], [0.0, 1.0, 1.0, 2.0]), 0)
         self.assertTrue(marker.exists())
 
-        # Changed lockfile clears scratch cache cleanly.
+        # Changed lockfile leaves the other PR warm.
         (self.pkg / "Package.resolved").write_text('{"pins":[{"identity":"x"}]}\n', encoding="utf-8")
         self.assertEqual(self.run_gate([], [0.0, 1.0, 1.0, 2.0]), 0)
-        self.assertFalse(marker.exists())
+        self.assertTrue(marker.exists())
+        self.assertEqual(len(list((self.root / "cache").rglob("swift-6.2.1*"))), 2)
+
+    def test_package_lock_held_through_build_and_test(self):
+        make_stub_swift(self.bin_dir, self.log)
+
+        def check_lock(cmd, clock):
+            lock = next((self.root / "cache").rglob(".lock"))
+            with lock.open("a") as handle, self.assertRaises(BlockingIOError):
+                gate.fcntl.flock(handle, gate.fcntl.LOCK_EX | gate.fcntl.LOCK_NB)
+            return 0, 1
+
+        with mock.patch.object(gate, "run_timed", side_effect=check_lock) as timed:
+            self.assertEqual(self.run_gate([], []), 0)
+            self.assertEqual(timed.call_count, 2)
 
     def test_github_hosted_runner_skips_local_scratch_path(self):
         make_stub_swift(self.bin_dir, self.log)

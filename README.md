@@ -75,8 +75,8 @@ jobs:
   runners without touching Mac Xcode runners or the host build lock. Separates
   `swift build --build-tests` from `swift test --skip-build` so timing ceilings measure actual test
   runtime rather than cold compilation, and optionally times an invariant/property test subset on
-  its own ceiling (`tools/ios/swift_pure_core_gate.py`). Uses Swift-version- and
-  `Package.resolved`-scoped persistent scratch caching on self-hosted runners and `actions/cache` on
+  its own ceiling, excluding it from the main run (`tools/ios/swift_pure_core_gate.py`). Uses Swift-version- and
+  `Package.resolved`-scoped persistent scratch caching under `<cache-root>/.pure-core/<repo>/` on self-hosted runners and `actions/cache` on
   GitHub-hosted runners. Inputs: `package-path` (required), optional `job-name`, `filter`,
   `invariant-filter`, `max-test-seconds` (60), `invariant-max-seconds` (30), `strict-timing` (on),
   `parallel` (on), `swift-test-args`, `persistent-cache` (on), `cache-root`, `cache-cap-gb` (10),
@@ -92,7 +92,9 @@ jobs:
   optional `ui-paths`, `opt-in-label`, `evidence-dir`, `artifact-prefix`, `retention-days` (14),
   `min-screenshots` (1), `require-appearances`, `require-sizes`, `warn-only` (false), `force`
   (false), `post-comment` (true), `runs-on`. Caller needs `contents: read`, `actions: read`,
-  `pull-requests: write` and `edited` in `pull_request.types`.
+  and `edited` in `pull_request.types`. Grant `pull-requests: write` only for comments.
+  When strict checks depend on a fresh upload, put both jobs in the same caller workflow
+  and set `needs: [screenshots]` on the gate, using the upload job ID in place of `screenshots`.
 - **`ios-testflight.yml`** - archive and upload to TestFlight (`workflow_call`): the Release
   RevenueCat key copied in and removed afterwards, then the engine tests and the app's own
   `tools/release/testflight.sh` in one step under the host build lock, with a reap before and after.
@@ -239,7 +241,8 @@ in composite actions at `@v1` without migrating their whole workflow:
 
 ## Migration guide: fast/slow CI split (100x SDLC)
 Every new input and workflow is additive, so existing callers pinned to `@v1` keep working with zero
-changes when the tag moves. Adopt the fast/slow split per repo in three steps:
+changes when the tag moves. The first ios-ci build will be cold as caches move from
+`<repo>/` to `<repo>/<swift-slug>/`. Old flat cache directories remain until the cap triggers pruning. Adopt the fast/slow split per repo in three steps:
 
 ### 1. Required-check split and GitHub Merge Queue pattern
 Separate **fast PR gates** (every push, including drafts; `<60s` on light / hosted Linux runners)

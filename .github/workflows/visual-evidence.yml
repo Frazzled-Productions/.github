@@ -89,20 +89,13 @@ on:
         description: "'true' when UI paths changed or the check was forced, else 'false'."
         value: ${{ jobs.visual-evidence.outputs.ui-changed }}
 
-permissions:
-  contents: read
-  actions: read
-  pull-requests: write
+# Inherit caller permissions so read-only callers can disable comments.
 
 jobs:
   visual-evidence:
     name: Visual UI evidence
     runs-on: ${{ inputs.runs-on == '' && fromJSON(vars.LIGHT_RUNNER || '"ubuntu-latest"') || (startsWith(inputs.runs-on, '[') || startsWith(inputs.runs-on, '"')) && fromJSON(inputs.runs-on) || inputs.runs-on }}
     timeout-minutes: 10
-    permissions:
-      contents: read
-      actions: read
-      pull-requests: write
     outputs:
       ui-changed: ${{ steps.check.outputs.ui-changed }}
     steps:
@@ -164,7 +157,7 @@ jobs:
             --post-comment "$POST_COMMENT"
 
       - name: Upload validated visual evidence artefact
-        if: ${{ !cancelled() && inputs.evidence-dir != '' && steps.check.outputs.screenshot-count != '0' && steps.check.outputs.screenshot-count != '' }}
+        if: ${{ success() && steps.check.outputs.valid == 'true' && inputs.evidence-dir != '' && steps.check.outputs.screenshot-count != '0' && steps.check.outputs.screenshot-count != '' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ inputs.artifact-prefix }}

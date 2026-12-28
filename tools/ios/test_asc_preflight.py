@@ -12,7 +12,7 @@ from urllib.error import HTTPError
 import asc_preflight as gate
 
 
-def png(colour):
+def png(colour, size=1024):
     def chunk(tag, data):
         return (
             struct.pack(">I", len(data))
@@ -21,8 +21,8 @@ def png(colour):
             + struct.pack(">I", zlib.crc32(tag + data))
         )
 
-    header = struct.pack(">IIBBBBB", 1024, 1024, 8, colour, 0, 0, 0)
-    rows = bytes(1024 * (1 + 1024 * {2: 3, 4: 2, 6: 4}[colour]))
+    header = struct.pack(">IIBBBBB", size, size, 8, colour, 0, 0, 0)
+    rows = bytes(size * (1 + size * {2: 3, 4: 2, 6: 4}[colour]))
     return (
         gate.PNG
         + chunk(b"IHDR", header)
@@ -43,6 +43,31 @@ class Bundle(unittest.TestCase):
 
     def rules(self):
         return [k for k, _ in gate.bundle(self.root)]
+
+    def test_small_icons(self):
+        rgb = png(2, 180)
+        self.icon.write_bytes(rgb)
+        self.assertEqual(self.rules(), [])
+        self.assertFalse(gate.check_icon(self.icon, True))
+        for bad in (png(6, 180), rgb[:33], rgb[:-1], png(2, 0)):
+            self.icon.write_bytes(bad)
+            self.assertEqual(self.rules(), [gate.ICON])
+
+    def test_lexer(self):
+        read = "ProcessInfo.processInfo.arguments"
+        for code, count in [
+            (f'let help = "{read}"', 0),
+            (f'let raw = #"a " {read}"#', 0),
+            (f'let s = "/*"\n{read}\nlet e = "*/"', 1),
+            (f'let doc = """\n#if DEBUG\n"""\n{read}', 1),
+            (f"// glob /*\n{read}\n// */", 1),
+            (f"/* outer /* inner */\n{read}\n*/", 0),
+            (f"#if (DEBUG)\n{read}\n#endif", 0),
+            (f"#if DEBUG && (os(iOS) || os(macOS))\n{read}\n#endif", 0),
+            (f"#if (DEBUG && os(iOS)) || os(macOS)\n{read}\n#endif", 1),
+        ]:
+            (self.root / "App.swift").write_text(code)
+            self.assertEqual(self.rules(), [gate.DEBUG] * count, code)
 
     def test_icons(self):
         rgb = png(2)
@@ -120,6 +145,83 @@ class Live(unittest.TestCase):
     def check(self, offline=True):
         return list(gate.live("1", lambda p: self.pages[p.split("?")[0]], offline))
 
+    def test_active_metadata(self):
+        old = {
+            "id": "old",
+            "attributes": {"appStoreState": "READY_FOR_SALE", "versionString": "1.0"},
+        }
+        current = {
+            "id": "v",
+            "attributes": {
+                "appVersionState": "PREPARE_FOR_SUBMISSION",
+                "versionString": "1.1",
+            },
+        }
+        versions = [
+            old,
+            current,
+            {
+                "id": "gone",
+                "attributes": {"appStoreState": "REPLACED_WITH_NEW_VERSION"},
+            },
+        ]
+        self.pages["v1/apps/1/appStoreVersions"] = versions
+        self.pages["v1/apps/1/appInfos"] = [
+            old,
+            {"id": "active", "attributes": {"state": "PREPARE_FOR_SUBMISSION"}},
+        ]
+        self.pages["v1/appInfos/active/appInfoLocalizations"] = []
+        self.assertEqual(self.check(), [])
+        self.locales[0]["attributes"]["description"] = "EULA: https://example.org/legal"
+        self.pages["v1/apps/1/appInfos"][1]["attributes"]["state"] = "PENDING_RELEASE"
+        self.assertIn("privacy", self.check()[0][1])
+        self.assertEqual(gate.select_versions(versions, "old"), [old])
+        current["attributes"]["appVersionState"] = "READY_FOR_DISTRIBUTION"
+        self.assertEqual(gate.select_versions(versions, None), [current])
+        with self.assertRaises(ValueError):
+            list(gate.live("../bad", None))
+
+    @patch("asc_preflight.socket.getaddrinfo")
+    def test_private_addresses(self, dns):
+        for host in [
+            "localhost",
+            "127.0.0.1",
+            "[::1]",
+            "[::ffff:10.0.0.1]",
+            "169.254.169.254",
+            "192.168.1.1",
+            "168.63.129.16",
+        ]:
+            self.assertFalse(gate.reachable("https://" + host + "/", False))
+        dns.return_value = [(2, 1, 6, "", (ip, 443)) for ip in ("1.1.1.1", "10.0.0.1")]
+        self.assertFalse(gate.reachable("https://example.org/", False))
+        with self.assertRaises(ValueError):
+            gate.HTTPSOnly().redirect_request(
+                gate.Request("https://example.com"),
+                None,
+                302,
+                "",
+                {},
+                "https://example.org/",
+            )
+
+    @patch(
+        "asc_preflight.socket.getaddrinfo",
+        return_value=[(2, 1, 6, "", ("1.1.1.1", 443))],
+    )
+    @patch("asc_preflight.build_opener")
+    def test_fallback(self, opener, dns):
+        fetch = opener.return_value.open
+        response = fetch.return_value
+        response.__enter__.return_value.status = 200
+        for status in (403, 405, 501):
+            fetch.reset_mock()
+            fetch.side_effect = [HTTPError("url", status, "failed", {}, None), response]
+            self.assertTrue(gate.reachable("https://example.org", False))
+            requests = [call.args[0] for call in fetch.call_args_list]
+            self.assertEqual([req.get_method() for req in requests], ["HEAD", "GET"])
+            self.assertTrue(all(req.get_header("User-agent") for req in requests))
+
     def test_one_missing(self):
         self.assertEqual(self.check(), [])
         self.locales[1]["attributes"]["description"] = "Privacy: https://example.org/p"
@@ -166,7 +268,11 @@ class Live(unittest.TestCase):
                 self.assertEqual(self.check(), [])
 
     @patch("asc_preflight.build_opener")
-    def test_network(self, opener):
+    @patch(
+        "asc_preflight.socket.getaddrinfo",
+        return_value=[(2, 1, 6, "", ("1.1.1.1", 443))],
+    )
+    def test_network(self, dns, opener):
         fetch = opener.return_value.open
         fetch.return_value.__enter__.return_value.status = 200
         self.assertEqual(self.check(False), [])

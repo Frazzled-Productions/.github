@@ -25,19 +25,22 @@ findings or an incomplete check. JSON contains `passed` and `findings` with
 uses the same environment variable names for the team API key, issuer and key ID.
 Supply the raw multiline .p8 contents in ASC_PRIVATE_KEY. Keep secrets out of PR jobs.
 
-- **ASC-3.1.2-EULA** checks all versions returned for the app unless given a version
-  resource ID. Any subscription in any group triggers it, including the first
+- **ASC-3.1.2-EULA** checks the newest in-flight version and editable app info by default.
+  Without a submission it selects the latest non-removed release. Pass a version
+  resource ID to override version selection. Any subscription in any group triggers it, including the first
   subscription awaiting review. Use a separate line for each link, for example
   `Terms of Use: https://www.apple.com/legal/internet-services/itunes/dev/stdeula/`
   and `Privacy Policy: https://example.org/privacy`. Label custom URLs with
   Terms of Use, EULA or Privacy Policy, even in translated copy. A matching
-  app info locale's privacyPolicyUrl also works. Probes follow HTTPS redirects
+  app info locale's privacyPolicyUrl also works. Probes use HEAD with GET fallback on 403, 405 or 501, follow up to five
+  public HTTPS redirects
   and require a final HTTP 200. `--skip-network` skips URL probes in tests only.
   ASC metadata still requires access.
 - **ASC-IAP-SCREENSHOT** checks every subscription and IAP in READY_TO_SUBMIT,
   WAITING_FOR_REVIEW or MISSING_METADATA. This includes other pending products
   because the gate uses app-wide inventory.
-- **BUNDLE-APPICON-PNG** checks marketing assets for PNG format and transparency.
+- **BUNDLE-APPICON-PNG** checks all icons for PNG integrity and transparency.
+  Marketing icons must be 1024x1024.
   Non-PNG icon files fail even when their dimensions cannot be established.
 - **BUNDLE-PRIVACY-MANIFEST** checks source presence. Confirm target membership in Xcode.
 - **BUNDLE-DEBUG-LAUNCH-ARGS** conservatively flags direct Swift reads of

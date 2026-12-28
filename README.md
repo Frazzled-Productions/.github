@@ -375,3 +375,33 @@ Planned for porting from Poke Memory in June 2026, then dropped because no live 
 
 The org is on GitHub Team (`gh api orgs/Frazzled-Productions -q .plan.name`), but secrets and
 ruleset bypasses are still wired per repo.
+
+## App Store preflight
+
+Use [asc-preflight.yml](.github/workflows/asc-preflight.yml) for iOS pull requests
+and release tags. See [App Review lessons](docs/app-review-lessons.md) for local
+commands, metadata conventions and the rejection ledger. Pin a reviewed revision
+containing this workflow. Omit the inputs and secrets for source checks alone.
+
+```yaml
+name: App Store preflight
+on:
+  pull_request:
+  push:
+    tags: ['v*']
+permissions:
+  contents: read
+jobs:
+  preflight:
+    uses: Frazzled-Productions/.github/.github/workflows/asc-preflight.yml@main
+    with:
+      app-id: ${{ github.event_name == 'push' && vars.ASC_APP_ID || '' }}
+    secrets:
+      ASC_KEY_ID: ${{ github.event_name == 'push' && vars.ASC_KEY_ID || '' }}
+      ASC_ISSUER_ID: ${{ github.event_name == 'push' && vars.ASC_ISSUER_ID || '' }}
+      ASC_PRIVATE_KEY: ${{ github.event_name == 'push' && secrets.ASC_PRIVATE_KEY || '' }}
+```
+
+Set ASC_APP_ID to the numeric Apple ID to enable live checks on trusted tags.
+Optionally pass `version-id` to select the submission and `runs-on` to override
+the light runner default.

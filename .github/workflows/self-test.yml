@@ -105,6 +105,8 @@ jobs:
         run: bash tools/ci/test-gitleaks-install.sh
       - name: OpenSpec installer tests
         run: bash tools/ci/test-openspec-install.sh
+      - name: Code quality installer tests
+        run: bash tools/ci/test-code-quality-installers.sh
       - name: OpenSpec pins match the release
         # The Mac pin never runs here, so check both against the release's own SHA256SUMS.
         run: |

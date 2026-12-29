@@ -116,6 +116,35 @@ jobs:
   with no sudo. Lifted from koinori's own `secret-scan.yml`. Free alternative to GitHub secret scanning
   on private repos. Inputs: optional `gitleaks-version`, `gitleaks-sha256` (linux_x64),
   `gitleaks-sha256-darwin-arm64`, `runs-on`.
+- **`swiftlint.yml`** - pinned, checksum-verified SwiftLint (`tools/ci/swiftlint-install.sh`, `0.65.1`)
+  on the light route (Linux X64/ARM64 via `swiftlint-static` or macOS via `portable_swiftlint`).
+  Layers a curated strict default config (`tools/ci/swiftlint-default.yml`: blocks `force_unwrapping`,
+  `force_cast`, `force_try`, giant functions/types/files/closures, high cyclomatic complexity,
+  `fatal_error_message`, standalone swallowed `try?` and empty `catch` blocks) beneath any repo-local
+  `.swiftlint.yml` (including custom regex rules). Supports baseline ratcheting (`baseline`), strict
+  mode (`strict`, default `true`) and gradual adoption (`warn-only`). Inputs: optional
+  `working-directory`, `paths`, `config`, `use-default-config`, `baseline`, `strict`, `warn-only`,
+  `swiftlint-version`, platform checksums, `job-name`, `runs-on`, `timeout-minutes`.
+- **`swiftformat.yml`** - pinned, checksum-verified SwiftFormat `--lint`
+  (`tools/ci/swiftformat-install.sh`, `0.64.8`) on the light route (Linux X64/ARM64 and macOS),
+  honouring repo-local `.swiftformat` files via `--base-config` so nested overrides still apply.
+  Inputs: optional `working-directory`, `paths`, `config`, `swift-version`, `exclude`, `warn-only`,
+  `swiftformat-version`, platform checksums, `job-name`, `runs-on`, `timeout-minutes`.
+- **`periphery.yml`** - pinned, checksum-verified Periphery Swift dead-code scan
+  (`tools/ci/periphery-install.sh`, `3.8.0`). Defaults to `["self-hosted", "macOS", "ARM64"]` (configurable
+  `runs-on`, e.g. `macos-latest`) and acquires `tools/ios/with-build-lock.sh` around builds so it
+  never collides with `ios-ci.yml`. Supports baseline ratcheting (`baseline`, failing loudly on new
+  dead code under `--strict` while recorded debt never blocks), Xcode projects/schemes and SwiftPM
+  packages. Inputs: optional `working-directory`, `config`, `project`, `schemes`, `baseline`,
+  `fail-on-missing-baseline`, `strict`, `warn-only`, `retain-public`, `retain-swift-ui-previews`,
+  `retain-codable-properties`, `exclude-tests`, `index-exclude`, `report-exclude`, `skip-build`,
+  `index-store-path`, `build-arguments`, `use-build-lock`, `periphery-version`,
+  `periphery-sha256-darwin`, `job-name`, `runs-on`, `timeout-minutes`.
+- **`knip.yml`** - fast (~2 s after install) Knip dead-file, unused-export and unused-dependency scan
+  for TypeScript, JavaScript and Next.js repositories, defaulting to `ubuntu-latest`. Auto-detects
+  npm, pnpm or yarn lockfiles, prefers repository-local `node_modules/.bin/knip` when present or runs
+  pinned `knip@6.59.0`, and supports `working-directory`, `warn-only` (`--no-exit-code`), `strict`,
+  `production`, `max-issues`, `include`/`exclude` and monorepo `workspace` filters.
 
 ### OpenSpec tooling
 Moved here from roast-conductor (owner decision 23 October 2026, `ops/research/openspec-trial-2026-10-21.md`,

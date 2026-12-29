@@ -1,0 +1,264 @@
+name: Knip dead-code scan (reusable)
+
+# Runs Knip to detect unused files, unused exports, unused types and unused dependencies in
+# TypeScript, JavaScript and Next.js repositories. Fast (~2 seconds after dependency install) on
+# ubuntu-latest with automatic lockfile detection (npm, pnpm, yarn), configurable working
+# directory, and optional warn-only or strict mode.
+#
+# Consumer (thin caller in a web repo's .github/workflows/knip.yml):
+#
+#   name: Knip
+#   on:
+#     pull_request:
+#     push:
+#       branches: [main]
+#   permissions:
+#     contents: read
+#   jobs:
+#     knip:
+#       uses: Frazzled-Productions/.github/.github/workflows/knip.yml@v1
+#       with:
+#         node-version: '24'
+#         warn-only: false
+#
+# Repo-local configuration is auto-discovered from knip.json, knip.jsonc, knip.ts, knip.config.ts
+# or package.json#knip. For gradual adoption, pass `warn-only: true` or commit Knip suppressions.
+# The job has no `if:` so it is safe as a required check.
+
+on:
+  workflow_call:
+    inputs:
+      working-directory:
+        description: Directory containing package.json (relative to the repository root).
+        type: string
+        default: '.'
+      node-version:
+        description: Node.js version for actions/setup-node.
+        type: string
+        default: '24'
+      package-manager:
+        description: Package manager to use ('auto', 'npm', 'pnpm' or 'yarn'). Auto-detects from lockfiles.
+        type: string
+        default: 'auto'
+      install-command:
+        description: Optional custom dependency install command. Empty auto-runs frozen install; set 'none' to skip installation.
+        type: string
+        default: ''
+      knip-version:
+        description: Pinned Knip npm version used when knip is not installed in node_modules (or use-local-knip is false).
+        type: string
+        default: '6.59.0'
+      use-local-knip:
+        description: Prefer node_modules/.bin/knip when present in the repository instead of npx knip@<knip-version>.
+        type: boolean
+        default: true
+      config:
+        description: Optional path to Knip config file (relative to working-directory). Empty uses Knip auto-discovery.
+        type: string
+        default: ''
+      workspace:
+        description: Optional newline-separated workspace filters (--workspace) for monorepos.
+        type: string
+        default: ''
+      production:
+        description: Analyse only production source files and omit unused devDependencies (--production).
+        type: boolean
+        default: false
+      strict:
+        description: Check each workspace's own dependencies strictly (--strict, implies --production).
+        type: boolean
+        default: false
+      treat-config-hints-as-errors:
+        description: Fail on stale ignore patterns or configuration hints (--treat-config-hints-as-errors).
+        type: boolean
+        default: false
+      max-issues:
+        description: Maximum allowed Knip issues before failing (--max-issues, default 0).
+        type: number
+        default: 0
+      warn-only:
+        description: Emit GitHub Actions annotations without failing the job (--no-exit-code).
+        type: boolean
+        default: false
+      include:
+        description: Optional comma-separated issue types to include (e.g. files,exports,dependencies).
+        type: string
+        default: ''
+      exclude:
+        description: Optional comma-separated issue types to exclude.
+        type: string
+        default: ''
+      job-name:
+        description: Display name for this job (useful when matching a required status check name).
+        type: string
+        default: Knip dead-code scan
+      runs-on:
+        description: Runner labels as a raw label, JSON string or JSON array. Defaults to ubuntu-latest.
+        type: string
+        default: 'ubuntu-latest'
+      timeout-minutes:
+        description: Job timeout in minutes.
+        type: number
+        default: 10
+
+permissions:
+  contents: read
+
+jobs:
+  knip:
+    name: ${{ inputs.job-name }}
+    runs-on: ${{ (startsWith(inputs.runs-on, '[') || startsWith(inputs.runs-on, '"')) && fromJSON(inputs.runs-on) || inputs.runs-on }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Detect package manager and lockfile
+        id: pm
+        env:
+          WORKING_DIR: ${{ inputs.working-directory }}
+          PACKAGE_MANAGER: ${{ inputs.package-manager }}
+        run: |
+          set -euo pipefail
+          cd "$WORKING_DIR"
+
+          pm="$PACKAGE_MANAGER"
+          if [ "$pm" = "auto" ]; then
+            if [ -f pnpm-lock.yaml ]; then
+              pm="pnpm"
+            elif [ -f yarn.lock ]; then
+              pm="yarn"
+            else
+              pm="npm"
+            fi
+          fi
+
+          case "$pm" in
+            npm|pnpm|yarn) ;;
+            *) echo "::error::Unsupported package-manager '$pm' (expected auto, npm, pnpm or yarn)."; exit 1 ;;
+          esac
+
+          npm_cache=""
+          lock_path=""
+          if [ "$pm" = "npm" ] && [ -f package-lock.json ]; then
+            npm_cache="npm"
+            lock_path="${WORKING_DIR%/}/package-lock.json"
+            lock_path="${lock_path#./}"
+          fi
+
+          {
+            echo "pm=$pm"
+            echo "npm-cache=$npm_cache"
+            echo "lock-path=$lock_path"
+          } >> "$GITHUB_OUTPUT"
+          echo "Detected package manager: $pm (npm cache: ${npm_cache:-disabled})"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ inputs.node-version }}
+          cache: ${{ steps.pm.outputs.npm-cache }}
+          cache-dependency-path: ${{ steps.pm.outputs.lock-path }}
+
+      - name: Install dependencies
+        if: inputs.install-command != 'none'
+        env:
+          WORKING_DIR: ${{ inputs.working-directory }}
+          PM: ${{ steps.pm.outputs.pm }}
+          INSTALL_CMD: ${{ inputs.install-command }}
+        run: |
+          set -euo pipefail
+          cd "$WORKING_DIR"
+
+          if [ -n "$INSTALL_CMD" ]; then
+            bash -euo pipefail -c "$INSTALL_CMD"
+            exit 0
+          fi
+
+          case "$PM" in
+            npm)
+              if [ -f package-lock.json ] || [ -f npm-shrinkwrap.json ]; then
+                npm ci
+              else
+                echo "::error::No package-lock.json found in '$WORKING_DIR'. Commit a lockfile or pass install-command."
+                exit 1
+              fi
+              ;;
+            pnpm)
+              corepack enable
+              pnpm install --frozen-lockfile
+              ;;
+            yarn)
+              corepack enable
+              yarn install --frozen-lockfile
+              ;;
+          esac
+
+      - name: Run Knip
+        env:
+          WORKING_DIR: ${{ inputs.working-directory }}
+          KNIP_VERSION: ${{ inputs.knip-version }}
+          USE_LOCAL_KNIP: ${{ inputs.use-local-knip }}
+          CONFIG_PATH: ${{ inputs.config }}
+          WORKSPACE_FILTERS: ${{ inputs.workspace }}
+          PRODUCTION: ${{ inputs.production }}
+          STRICT_MODE: ${{ inputs.strict }}
+          TREAT_CONFIG_HINTS: ${{ inputs.treat-config-hints-as-errors }}
+          MAX_ISSUES: ${{ inputs.max-issues }}
+          WARN_ONLY: ${{ inputs.warn-only }}
+          INCLUDE_TYPES: ${{ inputs.include }}
+          EXCLUDE_TYPES: ${{ inputs.exclude }}
+        run: |
+          set -euo pipefail
+          cd "$WORKING_DIR"
+
+          knip_args=(--no-progress --reporter github-actions)
+
+          if [ -n "$CONFIG_PATH" ]; then
+            if [ ! -f "$CONFIG_PATH" ]; then
+              echo "::error::Knip config '$CONFIG_PATH' not found in '$WORKING_DIR'."
+              exit 1
+            fi
+            knip_args+=(--config "$CONFIG_PATH")
+          fi
+
+          if [ -n "$WORKSPACE_FILTERS" ]; then
+            while IFS= read -r ws; do
+              [ -n "$ws" ] && knip_args+=(--workspace "$ws")
+            done <<< "$WORKSPACE_FILTERS"
+          fi
+
+          if [ "$STRICT_MODE" = "true" ]; then
+            knip_args+=(--strict)
+          elif [ "$PRODUCTION" = "true" ]; then
+            knip_args+=(--production)
+          fi
+
+          if [ "$TREAT_CONFIG_HINTS" = "true" ]; then
+            knip_args+=(--treat-config-hints-as-errors)
+          fi
+
+          if [ -n "$MAX_ISSUES" ] && [ "$MAX_ISSUES" != "0" ]; then
+            knip_args+=(--max-issues "$MAX_ISSUES")
+          fi
+
+          if [ -n "$INCLUDE_TYPES" ]; then
+            knip_args+=(--include "$INCLUDE_TYPES")
+          fi
+
+          if [ -n "$EXCLUDE_TYPES" ]; then
+            knip_args+=(--exclude "$EXCLUDE_TYPES")
+          fi
+
+          if [ "$WARN_ONLY" = "true" ]; then
+            knip_args+=(--no-exit-code)
+          fi
+
+          if [ "$USE_LOCAL_KNIP" = "true" ] && [ -x ./node_modules/.bin/knip ]; then
+            echo "Running repository-local Knip ($(./node_modules/.bin/knip --version))."
+            ./node_modules/.bin/knip "${knip_args[@]}"
+          else
+            echo "Running pinned knip@${KNIP_VERSION}."
+            npx --yes --package "knip@${KNIP_VERSION}" knip "${knip_args[@]}"
+          fi

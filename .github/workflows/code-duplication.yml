@@ -1,0 +1,84 @@
+name: Code duplication (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      paths:
+        description: Source directories or files, one per line
+        type: string
+        default: '.'
+      ignore:
+        description: Additional comma-separated jscpd ignore globs
+        type: string
+        default: ''
+      min-lines:
+        type: number
+        default: 5
+      min-tokens:
+        type: number
+        default: 50
+      baseline-count:
+        description: Optional total clone ceiling (-1 disables the ceiling)
+        type: number
+        default: -1
+      baseline-file:
+        description: Optional JSON array of clone fingerprints from the job summary
+        type: string
+        default: ''
+      warn-only:
+        type: boolean
+        default: false
+      runs-on:
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  duplication:
+    runs-on: ${{ inputs.runs-on == '' && fromJSON(vars.LIGHT_RUNNER || '"ubuntu-latest"') || (startsWith(inputs.runs-on, '[') || startsWith(inputs.runs-on, '"')) && fromJSON(inputs.runs-on) || inputs.runs-on }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: head
+          persist-credentials: false
+      - name: Check out the comparison revision
+        if: github.event.pull_request.base.sha || github.event.merge_group.base_sha || (github.event.before && github.event.before != '0000000000000000000000000000000000000000')
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+          path: base
+          persist-credentials: false
+      - name: Fetch the shared duplication tools at this workflow's commit
+        env:
+          # job.workflow_repository and job.workflow_sha name this reusable workflow's own repository and
+          # commit (GitHub's contexts reference). Read through toJSON(job) because actionlint 1.7.12
+          # does not know those two properties yet.
+          JOB_CONTEXT: ${{ toJSON(job) }}
+        run: |
+          set -euo pipefail
+          TOOLS_REPO=$(python3 -c 'import json, os; print(json.loads(os.environ["JOB_CONTEXT"]).get("workflow_repository") or "")')
+          TOOLS_SHA=$(python3 -c 'import json, os; print(json.loads(os.environ["JOB_CONTEXT"]).get("workflow_sha") or "")')
+          [[ "$TOOLS_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { echo "::error::job.workflow_repository is '$TOOLS_REPO', not owner/repo."; exit 1; }
+          [[ "$TOOLS_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::job.workflow_sha is '$TOOLS_SHA', not a SHA."; exit 1; }
+          tools="$RUNNER_TEMP/frazzled-duplication-tools"
+          rm -rf "$tools" && git init -q "$tools"
+          git -C "$tools" fetch -q --depth 1 "$GITHUB_SERVER_URL/$TOOLS_REPO" "$TOOLS_SHA"
+          git -C "$tools" checkout -q --detach FETCH_HEAD
+          # job.workflow_sha is the commit, or the tag object when the caller references an annotated tag.
+          # Either way it names exactly one commit, and that must be what is checked out.
+          want=$(git -C "$tools" rev-parse --verify --quiet "$TOOLS_SHA^{commit}") || { echo "::error::$TOOLS_SHA does not name a commit."; exit 1; }
+          if [ "$(git -C "$tools" rev-parse "FETCH_HEAD^{commit}")" != "$want" ] || [ "$(git -C "$tools" rev-parse HEAD)" != "$want" ]; then
+            echo "::error::Fetched the wrong tools commit."; exit 1
+          fi
+          cd "$tools/tools/ci/duplication"
+          npm ci --ignore-scripts --no-audit --no-fund
+      - name: Compare duplicate blocks
+        shell: bash
+        env:
+          OPTIONS: ${{ toJSON(inputs) }}
+          HAS_BASE: ${{ !!(github.event.pull_request.base.sha || github.event.merge_group.base_sha || (github.event.before && github.event.before != '0000000000000000000000000000000000000000')) }}
+        run: |
+          python3 "$RUNNER_TEMP/frazzled-duplication-tools/tools/ci/code_duplication.py"

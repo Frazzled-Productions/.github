@@ -146,6 +146,77 @@ jobs:
   pinned `knip@6.59.0`, and supports `working-directory`, `warn-only` (`--no-exit-code`), `strict`,
   `production`, `max-issues`, `include`/`exclude` and monorepo `workspace` filters.
 
+### Swift compiler warnings
+
+Use a clean build so incremental compilation cannot hide diagnostics. This job needs
+`contents: read`. The default runs `swift build` on Ubuntu. For Xcode, use a trusted,
+literal Bash command or a checked-in script. Never pass PR text as a command.
+
+```yaml
+jobs:
+  warnings:
+    permissions:
+      contents: read
+    uses: Frazzled-Productions/.github/.github/workflows/swift-warning-ratchet.yml@v1
+    with:
+      runs-on: macos-latest
+      command: xcodebuild -scheme App -destination 'generic/platform=iOS Simulator' clean build
+      baseline: .swift-warnings
+```
+
+To reuse a build, replace `command` with `log-file: build.log` and optionally set
+`log-artifact: compiler-output` with `needs: build` for an earlier job's uploaded log.
+Capture raw stdout and stderr before formatting. Strip the producing checkout prefix
+from paths if the two jobs have different workspace locations. Empty files, missing
+configured files and failed commands fail the job.
+
+Omit `baseline` to require zero warnings. From the consumer root, generate the initial
+list using a local checkout of this repository and a successful clean build log.
+
+```bash
+python3 ../.github/tools/ci/swift_warnings.py --snapshot build.log > .swift-warnings
+```
+
+Blank lines and lines starting with `#` in the baseline are ignored.
+The comparison strips colour and the current checkout prefix, then counts exact warning
+lines including file, line, column and message. Moving a warning or adding a duplicate
+fails even if another disappears. Removed warnings pass. Rerun the snapshot command
+and commit the reviewed deletions with each fix to prevent regressions. CI never writes
+to the branch. Use the same toolchain and build settings when refreshing the list.
+
+### Live deployment smoke checks
+
+Add this job after deployment for pokememory.com, koinori.com or frazzledproductions.com.
+Use the canonical HTTPS origin. The defaults check `/`, `/privacy` and `/terms` in
+parallel with GET requests, an eight-second socket timeout and no redirect following.
+Network errors and 5xx responses get two retries after one and two seconds.
+Other status failures and missing headers fail immediately.
+
+```yaml
+jobs:
+  smoke:
+    needs: deploy
+    permissions: {}
+    uses: Frazzled-Productions/.github/.github/workflows/web-deploy-smoke.yml@v1
+    with:
+      base-url: https://pokememory.com
+```
+
+Every route must return exactly 200 and non-empty Content-Security-Policy,
+Strict-Transport-Security, X-Frame-Options, X-Content-Type-Options, Referrer-Policy
+and Permissions-Policy headers. The check verifies presence only. Override either
+list with one entry per line. For example, a tutor-proxy Worker exposing a public
+health endpoint could use the following inputs with its own deployed origin and policy.
+
+```yaml
+with:
+  base-url: ${{ vars.TUTOR_PROXY_ORIGIN }}
+  paths: /health
+  required-headers: |
+    Strict-Transport-Security
+    X-Content-Type-Options
+```
+
 ### Code duplication
 
 After release, add this job to a caller triggered by `pull_request` with `contents: read`.

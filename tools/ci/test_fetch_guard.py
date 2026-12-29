@@ -24,7 +24,7 @@ COPIES = {
     "openspec-overlap.yml": 1, "openspec-required.yml": 1, "secret-scan.yml": 1,
     "asc-preflight.yml": 1,
     "swift-pure-core-gate.yml": 1, "visual-evidence.yml": 1,
-    "swiftlint.yml": 1, "swiftformat.yml": 1, "periphery.yml": 1,
+    "swiftlint.yml": 1, "swiftformat.yml": 1, "periphery.yml": 1, "swift-warning-ratchet.yml": 1,
 }
 WORKFLOWS = sorted((ROOT / ".github/workflows").glob("*.yml"))
 STEP = "- name: Fetch the shared OpenSpec tools at this workflow's commit"

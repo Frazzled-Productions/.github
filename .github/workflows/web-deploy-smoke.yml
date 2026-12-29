@@ -1,0 +1,102 @@
+name: Web deploy smoke (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      base-url:
+        description: HTTPS origin without a path.
+        required: true
+        type: string
+      paths:
+        description: One absolute path per line.
+        type: string
+        default: |
+          /
+          /privacy
+          /terms
+      required-headers:
+        description: One required header name per line, checked on every response.
+        type: string
+        default: |
+          Content-Security-Policy
+          Strict-Transport-Security
+          X-Frame-Options
+          X-Content-Type-Options
+          Referrer-Policy
+          Permissions-Policy
+
+permissions: {}
+
+jobs:
+  smoke:
+    name: Live HTTP smoke check
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - name: Check live routes and security headers
+        shell: bash
+        env:
+          BASE_URL: ${{ inputs.base-url }}
+          ROUTES: ${{ inputs.paths }}
+          HEADERS: ${{ inputs.required-headers }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from concurrent.futures import ThreadPoolExecutor
+          from http.client import HTTPSConnection, HTTPException
+          import os
+          import re
+          import sys
+          from time import sleep
+          from urllib.parse import urlsplit
+
+          try:
+              origin = urlsplit(os.environ["BASE_URL"])
+              port = origin.port
+          except ValueError as exc:
+              sys.exit(f"Invalid HTTPS origin: {exc}")
+          if (origin.scheme != "https" or not origin.hostname or origin.username is not None
+                  or port == 0 or origin.netloc.endswith(":")
+                  or origin.path not in ("", "/") or origin.query or origin.fragment):
+              sys.exit("Expected an HTTPS origin")
+
+          def items(key, pattern):
+              values = [s.strip() for s in os.environ[key].splitlines() if s.strip()]
+              if not values or not all(re.fullmatch(pattern, s) for s in values):
+                  sys.exit(f"Expected one valid entry per line in {key}")
+              return values
+
+          routes = items("ROUTES", r"/(?!/)[^\s#]*")
+          headers = items("HEADERS", r"[A-Za-z0-9-]+")
+
+          def check(path):
+              for delay in (0, 1, 2):
+                  if delay:
+                      sleep(delay)
+                  conn = HTTPSConnection(origin.hostname, port, timeout=8)
+                  try:
+                      conn.request("GET", path, headers={"User-Agent": "Frazzled-Web-Smoke/1.0"})
+                      response = conn.getresponse()
+                      detail = f"{origin.netloc}{path} HTTP {response.status}"
+                      if 500 <= response.status < 600:
+                          continue
+                      missing = [h for h in headers if not (response.getheader(h) or "").strip()]
+                      if missing:
+                          detail += " missing " + ", ".join(missing)
+                      return response.status == 200 and not missing, detail
+                  except (OSError, HTTPException) as exc:
+                      detail = f"{origin.netloc}{path} failed: {exc}"
+                  except ValueError as exc:
+                      return False, f"{origin.netloc}{path} invalid request: {exc}"
+                  finally:
+                      conn.close()
+              return False, detail + " after 3 attempts"
+
+          failed = False
+          with ThreadPoolExecutor(max_workers=8) as pool:
+              for ok, detail in pool.map(check, routes):
+                  print(("OK " if ok else "FAIL ") + detail)
+                  failed |= not ok
+          if failed:
+              sys.exit("::error::Live deployment smoke check failed")
+          PY

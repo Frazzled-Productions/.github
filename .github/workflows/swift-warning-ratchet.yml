@@ -1,0 +1,85 @@
+name: Swift warning ratchet (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      command:
+        description: Trusted Bash build command. Defaults to swift build when log-file is absent.
+        type: string
+        default: ''
+      log-file:
+        description: Raw build log relative to the checkout or downloaded artifact.
+        type: string
+        default: ''
+      log-artifact:
+        description: Optional artifact from an earlier job containing log-file.
+        type: string
+        default: ''
+      baseline:
+        description: Checked-in warning list. Empty requires zero warnings.
+        type: string
+        default: ''
+      runs-on:
+        description: Runner label or JSON labels. Use macos-latest for xcodebuild.
+        type: string
+        default: ubuntu-latest
+
+permissions:
+  contents: read
+
+jobs:
+  warnings:
+    name: Swift warning ratchet
+    runs-on: ${{ (startsWith(inputs.runs-on, '[') || startsWith(inputs.runs-on, '"')) && fromJSON(inputs.runs-on) || inputs.runs-on }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Fetch the shared OpenSpec tools at this workflow's commit
+        env:
+          # job.workflow_repository and job.workflow_sha name this reusable workflow's own repository and
+          # commit (GitHub's contexts reference). Read through toJSON(job) because actionlint 1.7.12
+          # does not know those two properties yet.
+          JOB_CONTEXT: ${{ toJSON(job) }}
+        run: |
+          set -euo pipefail
+          TOOLS_REPO=$(python3 -c 'import json, os; print(json.loads(os.environ["JOB_CONTEXT"]).get("workflow_repository") or "")')
+          TOOLS_SHA=$(python3 -c 'import json, os; print(json.loads(os.environ["JOB_CONTEXT"]).get("workflow_sha") or "")')
+          [[ "$TOOLS_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { echo "::error::job.workflow_repository is '$TOOLS_REPO', not owner/repo."; exit 1; }
+          [[ "$TOOLS_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::job.workflow_sha is '$TOOLS_SHA', not a SHA."; exit 1; }
+          tools="$RUNNER_TEMP/frazzled-openspec-tools"
+          rm -rf "$tools" && git init -q "$tools"
+          git -C "$tools" fetch -q --depth 1 "$GITHUB_SERVER_URL/$TOOLS_REPO" "$TOOLS_SHA"
+          git -C "$tools" checkout -q --detach FETCH_HEAD
+          # job.workflow_sha is the commit, or the tag object when the caller references an annotated tag.
+          # Either way it names exactly one commit, and that must be what is checked out.
+          want=$(git -C "$tools" rev-parse --verify --quiet "$TOOLS_SHA^{commit}") || { echo "::error::$TOOLS_SHA does not name a commit."; exit 1; }
+          if [ "$(git -C "$tools" rev-parse "FETCH_HEAD^{commit}")" != "$want" ] || [ "$(git -C "$tools" rev-parse HEAD)" != "$want" ]; then
+            echo "::error::Fetched the wrong tools commit."; exit 1
+          fi
+          echo "Shared tools: $TOOLS_REPO at $want (job.workflow_sha $TOOLS_SHA)"
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: inputs.log-artifact != ''
+        with:
+          name: ${{ inputs.log-artifact }}
+          path: ${{ runner.temp }}/swift-logs
+      - name: Compare compiler diagnostics
+        shell: bash
+        env:
+          BUILD_COMMAND: ${{ inputs.command }}
+          LOG_FILE: ${{ inputs.log-file }}
+          LOG_ARTIFACT: ${{ inputs.log-artifact }}
+          BASELINE: ${{ inputs.baseline }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$LOG_FILE" ]]; then
+            [[ -z "$BUILD_COMMAND" ]] || { echo "::error::Choose command or log-file"; exit 1; }
+            if [[ -n "$LOG_ARTIFACT" ]]; then LOG_FILE="$RUNNER_TEMP/swift-logs/$LOG_FILE"; fi
+          else
+            [[ -z "$LOG_ARTIFACT" ]] || { echo "::error::log-artifact requires log-file"; exit 1; }
+            LOG_FILE="$RUNNER_TEMP/swift-build.log"
+            bash -eo pipefail -c "${BUILD_COMMAND:-swift build}" 2>&1 | tee "$LOG_FILE"
+          fi
+          python3 "$RUNNER_TEMP/frazzled-openspec-tools/tools/ci/swift_warnings.py" -- "$LOG_FILE" "$BASELINE"

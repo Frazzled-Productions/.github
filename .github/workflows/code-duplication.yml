@@ -51,108 +51,34 @@ jobs:
           ref: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
           path: base
           persist-credentials: false
-      - name: Install jscpd outside the caller's checkout
-        working-directory: ${{ runner.temp }}
-        run: npm install --prefix "$RUNNER_TEMP/scanner" --ignore-scripts --no-audit --no-fund jscpd@4.0.5
+      - name: Fetch the shared duplication tools at this workflow's commit
+        env:
+          # job.workflow_repository and job.workflow_sha name this reusable workflow's own repository and
+          # commit (GitHub's contexts reference). Read through toJSON(job) because actionlint 1.7.12
+          # does not know those two properties yet.
+          JOB_CONTEXT: ${{ toJSON(job) }}
+        run: |
+          set -euo pipefail
+          TOOLS_REPO=$(python3 -c 'import json, os; print(json.loads(os.environ["JOB_CONTEXT"]).get("workflow_repository") or "")')
+          TOOLS_SHA=$(python3 -c 'import json, os; print(json.loads(os.environ["JOB_CONTEXT"]).get("workflow_sha") or "")')
+          [[ "$TOOLS_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { echo "::error::job.workflow_repository is '$TOOLS_REPO', not owner/repo."; exit 1; }
+          [[ "$TOOLS_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::job.workflow_sha is '$TOOLS_SHA', not a SHA."; exit 1; }
+          tools="$RUNNER_TEMP/frazzled-duplication-tools"
+          rm -rf "$tools" && git init -q "$tools"
+          git -C "$tools" fetch -q --depth 1 "$GITHUB_SERVER_URL/$TOOLS_REPO" "$TOOLS_SHA"
+          git -C "$tools" checkout -q --detach FETCH_HEAD
+          # job.workflow_sha is the commit, or the tag object when the caller references an annotated tag.
+          # Either way it names exactly one commit, and that must be what is checked out.
+          want=$(git -C "$tools" rev-parse --verify --quiet "$TOOLS_SHA^{commit}") || { echo "::error::$TOOLS_SHA does not name a commit."; exit 1; }
+          if [ "$(git -C "$tools" rev-parse "FETCH_HEAD^{commit}")" != "$want" ] || [ "$(git -C "$tools" rev-parse HEAD)" != "$want" ]; then
+            echo "::error::Fetched the wrong tools commit."; exit 1
+          fi
+          cd "$tools/tools/ci/duplication"
+          npm ci --ignore-scripts --no-audit --no-fund
       - name: Compare duplicate blocks
-        shell: python
+        shell: bash
         env:
           OPTIONS: ${{ toJSON(inputs) }}
           HAS_BASE: ${{ !!(github.event.pull_request.base.sha || github.event.merge_group.base_sha || (github.event.before && github.event.before != '0000000000000000000000000000000000000000')) }}
         run: |
-          import hashlib, html, json, os, subprocess, tempfile
-          from collections import Counter
-          from pathlib import Path
-
-          opts = json.loads(os.environ["OPTIONS"])
-          scanner = Path(os.environ["RUNNER_TEMP"]) / "scanner/node_modules/.bin/jscpd"
-          head = Path("head").resolve()
-          base = Path("base").resolve() if os.environ["HAS_BASE"] == "true" else None
-          paths = [p.strip() for p in opts["paths"].splitlines() if p.strip()]
-          limit = opts["baseline-count"]
-          for key, minimum in [("min-lines", 1), ("min-tokens", 1), ("baseline-count", -1)]:
-              if type(opts[key]) != int or opts[key] < minimum:
-                  raise ValueError(f"Invalid {key}")
-          if not paths:
-              raise ValueError("Supply at least one source path")
-
-          def local(root, path):
-              target = (root / path).resolve()
-              target.relative_to(root)
-              return target
-
-          def scan(root):
-              sources = []
-              for path in paths:
-                  if local(root, path).exists():
-                      sources.append(str(local(root, path)))
-                  elif root == head:
-                      raise ValueError(f"Missing source path {path}")
-              if not sources:
-                  return []
-              ignored = [
-                  "**/{.git,node_modules,build,.build,dist,out,coverage,DerivedData,Pods,.next,.venv,venv,openspec,docs}/**",
-                  "**/{tests,test,*Tests,__tests__,__snapshots__,snapshots,Snapshots,Previews,Preview Content,generated,Generated}/**",
-                  "**/{*.test.*,*.spec.*,test_*.py,*_test.py,*Tests.swift,*Test.swift,*Preview*.swift,*.snap,*.generated.*,*.g.*,*.min.js,*.d.ts}",
-                  *filter(None, opts["ignore"].split(",")),
-              ]
-              with tempfile.TemporaryDirectory() as tmp:
-                  config = Path(tmp) / "config.json"
-                  config.write_text(json.dumps({"ignore": ignored}))
-                  subprocess.run([
-                      scanner, "--config", config, "--silent", "--absolute", "--noSymlinks",
-                      "--format", "swift,typescript,tsx,javascript,jsx,python",
-                      "--max-lines", "100000", "--max-size", "5mb",
-                      "--min-lines", str(opts["min-lines"]), "--min-tokens", str(opts["min-tokens"]),
-                      "--reporters", "json", "--output", tmp, *sources
-                  ], cwd=tmp, check=True)
-                  report = Path(tmp) / "jscpd-report.json"
-                  # jscpd exits successfully without a report for an empty source set.
-                  if not report.exists():
-                      print(f"::warning::No eligible sources in {root.name}")
-                      return []
-                  duplicates = json.loads(report.read_text())["duplicates"]
-                  for clone in duplicates:
-                      for side in ("firstFile", "secondFile"):
-                          clone[side]["name"] = str(Path(clone[side]["name"]).relative_to(root))
-                  return duplicates
-
-          def fingerprint(clone):
-              names = sorted(clone[k]["name"] for k in ("firstFile", "secondFile"))
-              return hashlib.sha256(json.dumps([names, clone["fragment"]]).encode()).hexdigest()
-
-          if opts["baseline-file"]:
-              saved = json.loads(local(base or head, opts["baseline-file"]).read_text())
-              if not isinstance(saved, list) or not all(isinstance(s, str) for s in saved):
-                  raise ValueError("Expected a JSON array of fingerprints")
-              allowed = Counter(saved)
-          else:
-              allowed = Counter(map(fingerprint, scan(base))) if base else Counter()
-
-          clones = scan(head)
-          current = list(map(fingerprint, clones))
-          added = 0
-          rows = []
-          for clone, key in zip(clones, current):
-              new = allowed[key] <= 0
-              allowed[key] -= 1
-              added += new
-              pair = [f"{f['name']}:{f['start']}-{f['end']}" for f in
-                      (clone["firstFile"], clone["secondFile"])]
-              rows.append(("NEW " if new else "    ") + " ↔ ".join(pair))
-
-          failed = added or (limit >= 0 and len(clones) > limit)
-          title = f"{added} new clones, {len(clones)} total"
-          if limit >= 0:
-              title += f", ceiling {limit}"
-          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
-              print("##", title, file=summary)
-              print("Extract shared logic from these pairs.", file=summary)
-              print("<pre>", html.escape("\n".join(rows)), "</pre>", file=summary)
-              print("<details><summary>Current baseline JSON</summary>\n\n```json", file=summary)
-              print(json.dumps(sorted(current), indent=2), file=summary)
-              print("```\n</details>", file=summary)
-          if failed:
-              warn = opts["warn-only"]
-              print(f"::{'warning' if warn else 'error'}::{title}. See the job summary for file pairs.")
-              raise SystemExit(0 if warn else 1)
+          python3 "$RUNNER_TEMP/frazzled-duplication-tools/tools/ci/code_duplication.py"

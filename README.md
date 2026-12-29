@@ -148,7 +148,9 @@ For a fixed allowance, run with `warn-only: true` and commit the summary's JSON 
 as e.g. `.github/clones.json`. Then set `baseline-file: .github/clones.json` and remove
 `warn-only`. The job reads that file from the comparison revision when available, otherwise
 from the checkout. Refresh the array after removing debt to prevent its reintroduction.
-Scan errors still fail in warning mode.
+A missing or empty baseline fails in strict mode. In warning mode it emits a warning and
+scans with an empty allowance so the summary can seed a replacement file. Scanner errors
+still fail in warning mode.
 
 ### OpenSpec tooling
 Moved here from roast-conductor (owner decision 23 October 2026, `ops/research/openspec-trial-2026-10-21.md`,

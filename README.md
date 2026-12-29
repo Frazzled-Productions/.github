@@ -117,6 +117,39 @@ jobs:
   on private repos. Inputs: optional `gitleaks-version`, `gitleaks-sha256` (linux_x64),
   `gitleaks-sha256-darwin-arm64`, `runs-on`.
 
+### Code duplication
+
+After release, add this job to a caller triggered by `pull_request` with `contents: read`.
+
+```yaml
+jobs:
+  duplication:
+    uses: Frazzled-Productions/.github/.github/workflows/code-duplication.yml@v1
+    with:
+      paths: |
+        Sources
+        web/src
+      ignore: '**/vendor/**,**/fixtures/**'
+```
+
+Omit `paths` to scan the repository. jscpd 4.0.5 scans Swift, TS/TSX, JS/JSX and Python
+(default `min-lines: 5`, `min-tokens: 50`, up to 100,000 lines and 5 MB per file).
+It skips common test, generated, preview, snapshot, dependency, build, OpenSpec and docs paths.
+Use comma-separated additional globs with `ignore`. The usual `runs-on` override applies.
+Runners need Node, npm and Python 3.
+
+The job compares against the PR or merge group base, or the previous push SHA.
+Each reported file pair and copied fragment counts once per occurrence. Moving a block down
+a file preserves its fingerprint. Renaming a file or changing a duplicated block can flag it
+again. A new fingerprint fails even if the total falls. Set `baseline-count` for an additional
+ceiling. With no comparison revision, the starting allowance is empty.
+
+For a fixed allowance, run with `warn-only: true` and commit the summary's JSON array
+as e.g. `.github/clones.json`. Then set `baseline-file: .github/clones.json` and remove
+`warn-only`. The job reads that file from the comparison revision when available, otherwise
+from the checkout. Refresh the array after removing debt to prevent its reintroduction.
+Scan errors still fail in warning mode.
+
 ### OpenSpec tooling
 Moved here from roast-conductor (owner decision 23 October 2026, `ops/research/openspec-trial-2026-10-21.md`,
 "Review after Roast Conductor 1.0") so each app repo adopts OpenSpec with short callers. Every one of

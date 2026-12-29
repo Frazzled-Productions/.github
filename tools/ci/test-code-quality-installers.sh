@@ -165,6 +165,138 @@ for s in "$SWIFTLINT_SCRIPT" "$SWIFTFORMAT_SCRIPT" "$PERIPHERY_SCRIPT"; do
   fi
 done
 
+# --- Real SwiftLint regression tests (config staging + ordered baseline) ---
+if command -v swiftlint >/dev/null 2>&1; then
+  echo "swiftlint regression checks (real binary)"
+
+  # On macOS, /var and /tmp map to /private/var and /private/tmp, which breaks SwiftLint's
+  # baseline path comparison against rootDirectory. Place the fixture under RUNNER_TEMP or HOME
+  # on macOS so realpath equals path (matching real repo checkouts).
+  SL_BASE="${TMPDIR:-/tmp}"
+  if [ "$(uname -s)" = "Darwin" ]; then
+    SL_BASE="${RUNNER_TEMP:-$HOME}"
+  fi
+  SL_WORK="$(mktemp -d "${SL_BASE%/}/.swiftlint-regression.XXXXXX")"
+  trap 'rm -rf "$T" "$SL_WORK"' EXIT
+
+  if [ "$(uname -s)" = "Linux" ] && [ -z "${LINUX_SOURCEKIT_LIB_PATH:-}" ]; then
+    if command -v swift >/dev/null 2>&1; then
+      swift_lib="$(cd "$(dirname "$(command -v swift)")/../lib" 2>/dev/null && pwd || true)"
+      if [ -n "$swift_lib" ] && [ -f "$swift_lib/libsourcekitdInProc.so" ]; then
+        export LINUX_SOURCEKIT_LIB_PATH="$swift_lib"
+      fi
+    fi
+  fi
+
+  DEFAULT_CFG="$HERE/swiftlint-default.yml"
+  mkdir -p "$SL_WORK/Pods" "$SL_WORK/Sources"
+  printf 'func pod(_ value: Int?) throws {\n    _ = value!\n    try? pod(value)\n}\n' > "$SL_WORK/Pods/A.swift"
+  printf 'func clean(_ value: Int?) -> Int {\n    value ?? 0\n}\n' > "$SL_WORK/Sources/Good.swift"
+  cat > "$SL_WORK/.swiftlint.yml" <<'YAML'
+custom_rules:
+  no_print:
+    name: "No print"
+    regex: '\bprint\('
+    message: "Use Logger instead of print()"
+    severity: error
+YAML
+
+  # 1. Confirm external config path misses Pods/ exclusion (reproducing the bug).
+  if (cd "$SL_WORK" && swiftlint lint --config "$DEFAULT_CFG" --config .swiftlint.yml --strict --no-cache >/dev/null 2>&1); then
+    bad "expected external config path to fail on Pods/A.swift (regression precondition)"
+  else
+    ok "external config path reproduces Pods/A.swift leakage"
+  fi
+
+  # 2. Confirm staging shared default in the working directory excludes Pods/A.swift and cleans up.
+  if (
+    set -euo pipefail
+    cd "$SL_WORK"
+    staged_cfg=""
+    trap 'rm -f -- "${staged_cfg:-}"' EXIT
+    staged_cfg="$(pwd -P)/$(basename "$(mktemp ./.swiftlint-frazzled-default.XXXXXX)")"
+    cp "$DEFAULT_CFG" "$staged_cfg"
+    swiftlint lint --config "$staged_cfg" --config .swiftlint.yml --strict --no-cache >/dev/null 2>&1
+  ); then
+    ok "staged default config excludes Pods/A.swift under strict lint"
+  else
+    bad "staged default config failed strict lint with Pods/A.swift"
+  fi
+
+  if find "$SL_WORK" -maxdepth 1 -name '.swiftlint-frazzled-default.*' | grep -q .; then
+    bad "staged default config was not cleaned up"
+  else
+    ok "staged default config cleaned up on exit"
+  fi
+
+  # 3. Confirm local-only baseline misses shared force_unwrapping while ordered baseline covers both.
+  printf 'func legacy(_ value: Int?) {\n    _ = value!\n    print(value ?? 0)\n}\n' > "$SL_WORK/Sources/Legacy.swift"
+  (
+    cd "$SL_WORK"
+    staged_cfg=""
+    trap 'rm -f -- "${staged_cfg:-}"' EXIT
+    staged_cfg="$(pwd -P)/$(basename "$(mktemp ./.swiftlint-frazzled-default.XXXXXX)")"
+    cp "$DEFAULT_CFG" "$staged_cfg"
+
+    swiftlint lint --config .swiftlint.yml --no-cache --write-baseline local-only.json >/dev/null 2>&1 || true
+    swiftlint lint --config "$staged_cfg" --config .swiftlint.yml --no-cache --write-baseline ordered.json >/dev/null 2>&1 || true
+  )
+
+  if grep -q 'force_unwrapping' "$SL_WORK/local-only.json"; then
+    bad "local-only baseline unexpectedly included shared force_unwrapping"
+  else
+    ok "local-only baseline misses shared force_unwrapping"
+  fi
+
+  if grep -q 'force_unwrapping' "$SL_WORK/ordered.json" && ! grep -q 'Pods/A.swift' "$SL_WORK/ordered.json"; then
+    ok "ordered baseline records shared force_unwrapping and excludes Pods/A.swift"
+  else
+    bad "ordered baseline missing force_unwrapping or leaked Pods/A.swift"
+  fi
+
+  # Local-only baseline must fail under ordered configs + --strict.
+  if (
+    cd "$SL_WORK"
+    staged_cfg="$(pwd -P)/$(basename "$(mktemp ./.swiftlint-frazzled-default.XXXXXX)")"
+    trap 'rm -f -- "$staged_cfg"' EXIT
+    cp "$DEFAULT_CFG" "$staged_cfg"
+    swiftlint lint --config "$staged_cfg" --config .swiftlint.yml --baseline local-only.json --strict --no-cache >/dev/null 2>&1
+  ); then
+    bad "local-only baseline unexpectedly passed strict lint under ordered configs"
+  else
+    ok "local-only baseline fails strict lint under ordered configs"
+  fi
+
+  # Ordered baseline must pass strict lint for recorded legacy violations.
+  if (
+    cd "$SL_WORK"
+    staged_cfg="$(pwd -P)/$(basename "$(mktemp ./.swiftlint-frazzled-default.XXXXXX)")"
+    trap 'rm -f -- "$staged_cfg"' EXIT
+    cp "$DEFAULT_CFG" "$staged_cfg"
+    swiftlint lint --config "$staged_cfg" --config .swiftlint.yml --baseline ordered.json --strict --no-cache >/dev/null 2>&1
+  ); then
+    ok "ordered baseline passes strict lint for legacy violations"
+  else
+    bad "ordered baseline failed strict lint for legacy violations"
+  fi
+
+  # New violation outside the ordered baseline must still fail loudly.
+  printf 'func newBad(_ value: Int?) {\n    _ = value!\n}\n' > "$SL_WORK/Sources/NewBad.swift"
+  if (
+    cd "$SL_WORK"
+    staged_cfg="$(pwd -P)/$(basename "$(mktemp ./.swiftlint-frazzled-default.XXXXXX)")"
+    trap 'rm -f -- "$staged_cfg"' EXIT
+    cp "$DEFAULT_CFG" "$staged_cfg"
+    swiftlint lint --config "$staged_cfg" --config .swiftlint.yml --baseline ordered.json --strict --no-cache >/dev/null 2>&1
+  ); then
+    bad "new violation unexpectedly passed with ordered baseline"
+  else
+    ok "new violation fails loudly with ordered baseline"
+  fi
+else
+  echo "  (no swiftlint on PATH: real SwiftLint regression checks skipped)"
+fi
+
 echo
 if [ "$FAIL" -ne 0 ]; then echo "$PASS passed, $FAIL FAILED"; exit 1; fi
 echo "$PASS passed"

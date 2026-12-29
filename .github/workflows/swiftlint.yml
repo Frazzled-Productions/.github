@@ -25,8 +25,16 @@ name: SwiftLint (reusable)
 #         baseline: .swiftlint-baseline.json
 #         strict: true
 #
-# Generate or refresh a baseline locally with:
-#   swiftlint lint --config .swiftlint.yml --write-baseline .swiftlint-baseline.json
+# Generate or refresh a baseline locally using the exact same ordered configs (shared default
+# staged in the repository root so relative exclusions resolve against this repo, followed by any
+# repo-local .swiftlint.yml):
+#
+#   curl -sSfL https://raw.githubusercontent.com/Frazzled-Productions/.github/v1/tools/ci/swiftlint-default.yml -o .swiftlint-default.tmp.yml
+#   swiftlint lint --config .swiftlint-default.tmp.yml --config .swiftlint.yml --no-cache --write-baseline .swiftlint-baseline.json
+#   rm -f .swiftlint-default.tmp.yml
+#
+# Omit `--config .swiftlint.yml` if the repository has no local config, or omit the shared
+# default if the caller sets `use-default-config: false`.
 #
 # If a repo-local .swiftlint.yml uses `only_rules`, pass `use-default-config: false` because
 # SwiftLint does not permit mixing `only_rules` with `opt_in_rules`/`disabled_rules` across parent
@@ -167,10 +175,24 @@ jobs:
           fi
 
           default_cfg="$RUNNER_TEMP/frazzled-openspec-tools/tools/ci/swiftlint-default.yml"
+          staged_cfg=""
+          cleanup() {
+            if [ -n "$staged_cfg" ]; then
+              rm -f -- "$staged_cfg"
+            fi
+          }
+          trap cleanup EXIT
+
           args=(lint --reporter github-actions-logging --no-cache)
 
           if [ "$USE_DEFAULT_CONFIG" = "true" ]; then
-            args+=(--config "$default_cfg")
+            # Stage the shared default config inside the target working directory so SwiftLint
+            # resolves relative `excluded:` paths (e.g. Pods, .build, DerivedData) against this
+            # repository instead of RUNNER_TEMP. mktemp creates an unpredictable O_EXCL file and
+            # the EXIT trap guarantees cleanup.
+            staged_cfg="$(pwd -P)/$(basename "$(mktemp ./.swiftlint-frazzled-default.XXXXXX)")"
+            cp "$default_cfg" "$staged_cfg"
+            args+=(--config "$staged_cfg")
             if [ -n "$CONFIG_PATH" ] && [ -f "$CONFIG_PATH" ]; then
               echo "Layering repo-local SwiftLint config '$CONFIG_PATH' on top of curated defaults."
               args+=(--config "$CONFIG_PATH")

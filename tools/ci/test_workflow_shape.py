@@ -94,6 +94,11 @@ class Shape(unittest.TestCase):
             text = (WORKFLOWS / name).read_text(encoding="utf-8")
             self.assertIn("vars.LIGHT_RUNNER", text, name)
 
+        swiftlint = (WORKFLOWS / "swiftlint.yml").read_text(encoding="utf-8")
+        self.assertIn("mktemp ./.swiftlint-frazzled-default.XXXXXX", swiftlint)
+        self.assertIn("trap cleanup EXIT", swiftlint)
+        self.assertIn("--config .swiftlint-default.tmp.yml --config .swiftlint.yml", swiftlint)
+
         periphery = (WORKFLOWS / "periphery.yml").read_text(encoding="utf-8")
         self.assertIn('["self-hosted", "macOS", "ARM64"]', periphery)
         self.assertIn("with-build-lock.sh", periphery)

@@ -10,10 +10,8 @@ import sys
 def diagnostics(lines, root):
     for raw in lines:
         line = re.sub(r"\x1b\[[0-9;]*m", "", raw).strip()
-        # Swift also prints a source excerpt with a second copy under the caret.
-        if re.match(r"^[|│`╰ ^~\-]+warning:", line):
-            continue
-        if re.search(r"(?:^|:\s*)warning:", line):
+        # Match the diagnostic prefix only, never embedded text in notes or excerpts.
+        if re.match(r"^(?:(?!(?:note|error):)[^:|│]+(?::\d+(?::\d+)?)?:\s*)?warning:", line):
             yield line.replace(str(root) + "/", "")
 
 
@@ -33,7 +31,8 @@ def main():
         return
     allowed = Counter()
     if args.baseline:
-        allowed.update(Path(args.baseline).read_text().splitlines())
+        allowed.update(line for line in Path(args.baseline).read_text().splitlines()
+                       if line.strip() and not line.lstrip().startswith("#"))
     added, fixed = current - allowed, allowed - current
     print(f"Swift warnings: {sum(current.values())} total, "
           f"{sum(added.values())} new, {sum(fixed.values())} removed")

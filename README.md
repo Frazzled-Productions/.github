@@ -177,6 +177,7 @@ list using a local checkout of this repository and a successful clean build log.
 python3 ../.github/tools/ci/swift_warnings.py --snapshot build.log > .swift-warnings
 ```
 
+Blank lines and lines starting with `#` in the baseline are ignored.
 The comparison strips colour and the current checkout prefix, then counts exact warning
 lines including file, line, column and message. Moving a warning or adding a duplicate
 fails even if another disappears. Removed warnings pass. Rerun the snapshot command
@@ -188,6 +189,8 @@ to the branch. Use the same toolchain and build settings when refreshing the lis
 Add this job after deployment for pokememory.com, koinori.com or frazzledproductions.com.
 Use the canonical HTTPS origin. The defaults check `/`, `/privacy` and `/terms` in
 parallel with GET requests, an eight-second socket timeout and no redirect following.
+Network errors and 5xx responses get two retries after one and two seconds.
+Other status failures and missing headers fail immediately.
 
 ```yaml
 jobs:

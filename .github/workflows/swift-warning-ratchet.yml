@@ -82,4 +82,4 @@ jobs:
             LOG_FILE="$RUNNER_TEMP/swift-build.log"
             bash -eo pipefail -c "${BUILD_COMMAND:-swift build}" 2>&1 | tee "$LOG_FILE"
           fi
-          python3 "$RUNNER_TEMP/frazzled-openspec-tools/tools/ci/swift_warnings.py" "$LOG_FILE" "$BASELINE"
+          python3 "$RUNNER_TEMP/frazzled-openspec-tools/tools/ci/swift_warnings.py" -- "$LOG_FILE" "$BASELINE"

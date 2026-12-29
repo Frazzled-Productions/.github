@@ -47,10 +47,16 @@ jobs:
           import os
           import re
           import sys
+          from time import sleep
           from urllib.parse import urlsplit
 
-          origin = urlsplit(os.environ["BASE_URL"])
+          try:
+              origin = urlsplit(os.environ["BASE_URL"])
+              port = origin.port
+          except ValueError as exc:
+              sys.exit(f"Invalid HTTPS origin: {exc}")
           if (origin.scheme != "https" or not origin.hostname or origin.username is not None
+                  or port == 0 or origin.netloc.endswith(":")
                   or origin.path not in ("", "/") or origin.query or origin.fragment):
               sys.exit("Expected an HTTPS origin")
 
@@ -64,19 +70,27 @@ jobs:
           headers = items("HEADERS", r"[A-Za-z0-9-]+")
 
           def check(path):
-              conn = HTTPSConnection(origin.hostname, origin.port, timeout=8)
-              try:
-                  conn.request("GET", path)
-                  response = conn.getresponse()
-                  missing = [h for h in headers if not (response.getheader(h) or "").strip()]
-                  detail = f"{origin.netloc}{path} HTTP {response.status}"
-                  if missing:
-                      detail += " missing " + ", ".join(missing)
-                  return response.status == 200 and not missing, detail
-              except (OSError, HTTPException, ValueError) as exc:
-                  return False, f"{origin.netloc}{path} failed: {exc}"
-              finally:
-                  conn.close()
+              for delay in (0, 1, 2):
+                  if delay:
+                      sleep(delay)
+                  conn = HTTPSConnection(origin.hostname, port, timeout=8)
+                  try:
+                      conn.request("GET", path, headers={"User-Agent": "Frazzled-Web-Smoke/1.0"})
+                      response = conn.getresponse()
+                      detail = f"{origin.netloc}{path} HTTP {response.status}"
+                      if 500 <= response.status < 600:
+                          continue
+                      missing = [h for h in headers if not (response.getheader(h) or "").strip()]
+                      if missing:
+                          detail += " missing " + ", ".join(missing)
+                      return response.status == 200 and not missing, detail
+                  except (OSError, HTTPException) as exc:
+                      detail = f"{origin.netloc}{path} failed: {exc}"
+                  except ValueError as exc:
+                      return False, f"{origin.netloc}{path} invalid request: {exc}"
+                  finally:
+                      conn.close()
+              return False, detail + " after 3 attempts"
 
           failed = False
           with ThreadPoolExecutor(max_workers=8) as pool:

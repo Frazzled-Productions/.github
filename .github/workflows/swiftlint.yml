@@ -1,0 +1,235 @@
+name: SwiftLint (reusable)
+
+# Runs a pinned, checksum-verified SwiftLint binary against a Swift/iOS repository with a curated
+# strict default config (tools/ci/swiftlint-default.yml: blocks force unwraps, force casts, force
+# try, giant functions/types/files/closures, high cyclomatic complexity, swallowed try? and empty
+# catch blocks), layered cleanly beneath any repo-local .swiftlint.yml (including custom regex
+# rules). Supports baseline ratcheting so legacy debt never blocks while new violations fail loudly.
+#
+# Runs on the organisation's light pool (vars.LIGHT_RUNNER) or GitHub-hosted ubuntu-latest on
+# public repos, with no Mac Xcode runner or build lock required.
+#
+# Consumer (thin caller in the repo's .github/workflows/swiftlint.yml):
+#
+#   name: SwiftLint
+#   on:
+#     pull_request:
+#     push:
+#       branches: [main]
+#   permissions:
+#     contents: read
+#   jobs:
+#     swiftlint:
+#       uses: Frazzled-Productions/.github/.github/workflows/swiftlint.yml@v1
+#       with:
+#         baseline: .swiftlint-baseline.json
+#         strict: true
+#
+# Generate or refresh a baseline locally using the exact same ordered configs (shared default
+# staged in the repository root so relative exclusions resolve against this repo, followed by any
+# repo-local .swiftlint.yml):
+#
+#   curl -sSfL https://raw.githubusercontent.com/Frazzled-Productions/.github/v1/tools/ci/swiftlint-default.yml -o .swiftlint-default.tmp.yml
+#   swiftlint lint --config .swiftlint-default.tmp.yml --config .swiftlint.yml --no-cache --write-baseline .swiftlint-baseline.json
+#   rm -f .swiftlint-default.tmp.yml
+#
+# Omit `--config .swiftlint.yml` if the repository has no local config, or omit the shared
+# default if the caller sets `use-default-config: false`.
+#
+# If a repo-local .swiftlint.yml uses `only_rules`, pass `use-default-config: false` because
+# SwiftLint does not permit mixing `only_rules` with `opt_in_rules`/`disabled_rules` across parent
+# and child configs. The job has no `if:` so it is safe as a required check.
+
+on:
+  workflow_call:
+    inputs:
+      working-directory:
+        description: Directory to lint from (relative to the repository root).
+        type: string
+        default: '.'
+      paths:
+        description: Optional newline-separated files or directories to lint (relative to working-directory). Empty lints the whole working-directory.
+        type: string
+        default: ''
+      config:
+        description: Path to repo-local SwiftLint config (relative to working-directory). Layered on top of the curated default when present.
+        type: string
+        default: '.swiftlint.yml'
+      use-default-config:
+        description: Layer the shared curated strict default config beneath any repo-local config. Set false if your local config uses only_rules.
+        type: boolean
+        default: true
+      baseline:
+        description: Optional path to a SwiftLint baseline JSON file (relative to working-directory) so existing violations never block new work.
+        type: string
+        default: ''
+      strict:
+        description: Treat warnings as errors (--strict). Ignored when warn-only is true.
+        type: boolean
+        default: true
+      warn-only:
+        description: Downgrade errors to warnings (--lenient) for gradual adoption without failing the job.
+        type: boolean
+        default: false
+      swiftlint-version:
+        description: Pinned SwiftLint release version.
+        type: string
+        default: '0.65.1'
+      swiftlint-sha256-linux-x64:
+        description: SHA-256 of swiftlint_linux_amd64.zip for swiftlint-version.
+        type: string
+        default: 'caeed6f4a679c35539ffaf124f6c4ab4a8416917f7d8796279dc52b74026059d'
+      swiftlint-sha256-linux-arm64:
+        description: SHA-256 of swiftlint_linux_arm64.zip for swiftlint-version.
+        type: string
+        default: '9ffa52f478e6d8eb485d37d14715ffac90abc81c58f3370d598bf75be05605f8'
+      swiftlint-sha256-darwin:
+        description: SHA-256 of portable_swiftlint.zip for swiftlint-version.
+        type: string
+        default: 'c1e429b0599cf1b516f369a2d9ec04eaf0e436f3c12b637df8851fa52ff694d0'
+      job-name:
+        description: Display name for this job (useful when matching a required status check name).
+        type: string
+        default: SwiftLint
+      runs-on:
+        description: Runner labels as a JSON array or JSON string, or one raw label. Empty means vars.LIGHT_RUNNER, else ubuntu-latest.
+        type: string
+        default: ''
+      timeout-minutes:
+        description: Job timeout in minutes.
+        type: number
+        default: 10
+
+permissions:
+  contents: read
+
+jobs:
+  swiftlint:
+    name: ${{ inputs.job-name }}
+    runs-on: ${{ inputs.runs-on == '' && fromJSON(vars.LIGHT_RUNNER || '"ubuntu-latest"') || (startsWith(inputs.runs-on, '[') || startsWith(inputs.runs-on, '"')) && fromJSON(inputs.runs-on) || inputs.runs-on }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    steps:
+      - name: Fetch the shared OpenSpec tools at this workflow's commit
+        env:
+          # job.workflow_repository and job.workflow_sha name this reusable workflow's own repository and
+          # commit (GitHub's contexts reference). Read through toJSON(job) because actionlint 1.7.12
+          # does not know those two properties yet.
+          JOB_CONTEXT: ${{ toJSON(job) }}
+        run: |
+          set -euo pipefail
+          TOOLS_REPO=$(python3 -c 'import json, os; print(json.loads(os.environ["JOB_CONTEXT"]).get("workflow_repository") or "")')
+          TOOLS_SHA=$(python3 -c 'import json, os; print(json.loads(os.environ["JOB_CONTEXT"]).get("workflow_sha") or "")')
+          [[ "$TOOLS_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { echo "::error::job.workflow_repository is '$TOOLS_REPO', not owner/repo."; exit 1; }
+          [[ "$TOOLS_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::job.workflow_sha is '$TOOLS_SHA', not a SHA."; exit 1; }
+          tools="$RUNNER_TEMP/frazzled-openspec-tools"
+          rm -rf "$tools" && git init -q "$tools"
+          git -C "$tools" fetch -q --depth 1 "$GITHUB_SERVER_URL/$TOOLS_REPO" "$TOOLS_SHA"
+          git -C "$tools" checkout -q --detach FETCH_HEAD
+          # job.workflow_sha is the commit, or the tag object when the caller references an annotated tag.
+          # Either way it names exactly one commit, and that must be what is checked out.
+          want=$(git -C "$tools" rev-parse --verify --quiet "$TOOLS_SHA^{commit}") || { echo "::error::$TOOLS_SHA does not name a commit."; exit 1; }
+          if [ "$(git -C "$tools" rev-parse "FETCH_HEAD^{commit}")" != "$want" ] || [ "$(git -C "$tools" rev-parse HEAD)" != "$want" ]; then
+            echo "::error::Fetched the wrong tools commit."; exit 1
+          fi
+          echo "Shared tools: $TOOLS_REPO at $want (job.workflow_sha $TOOLS_SHA)"
+
+      - name: Install pinned SwiftLint
+        env:
+          VERSION: ${{ inputs.swiftlint-version }}
+          SHA256_LINUX_X64: ${{ inputs.swiftlint-sha256-linux-x64 }}
+          SHA256_LINUX_ARM64: ${{ inputs.swiftlint-sha256-linux-arm64 }}
+          SHA256_DARWIN: ${{ inputs.swiftlint-sha256-darwin }}
+        run: |
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP/swiftlint-bin" && mkdir -p "$RUNNER_TEMP/swiftlint-bin"
+          bash "$RUNNER_TEMP/frazzled-openspec-tools/tools/ci/swiftlint-install.sh" \
+            "$VERSION" "$SHA256_LINUX_X64" "$SHA256_LINUX_ARM64" "$SHA256_DARWIN" \
+            "$RUNNER_TEMP/swiftlint-bin"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run SwiftLint
+        env:
+          WORKING_DIR: ${{ inputs.working-directory }}
+          LINT_PATHS: ${{ inputs.paths }}
+          CONFIG_PATH: ${{ inputs.config }}
+          USE_DEFAULT_CONFIG: ${{ inputs.use-default-config }}
+          BASELINE_PATH: ${{ inputs.baseline }}
+          STRICT_MODE: ${{ inputs.strict }}
+          WARN_ONLY: ${{ inputs.warn-only }}
+        run: |
+          set -euo pipefail
+          cd "$WORKING_DIR"
+
+          # On Linux runners with Swift installed (such as GitHub-hosted ubuntu-latest), expose
+          # libsourcekitdInProc.so so custom_rules and SourceKit-backed checks run identically to macOS.
+          if [ "${RUNNER_OS:-}" = "Linux" ] && [ -z "${LINUX_SOURCEKIT_LIB_PATH:-}" ]; then
+            if command -v swift >/dev/null 2>&1; then
+              swift_lib="$(cd "$(dirname "$(command -v swift)")/../lib" 2>/dev/null && pwd || true)"
+              if [ -n "$swift_lib" ] && [ -f "$swift_lib/libsourcekitdInProc.so" ]; then
+                export LINUX_SOURCEKIT_LIB_PATH="$swift_lib"
+              fi
+            fi
+          fi
+
+          default_cfg="$RUNNER_TEMP/frazzled-openspec-tools/tools/ci/swiftlint-default.yml"
+          staged_cfg=""
+          cleanup() {
+            if [ -n "$staged_cfg" ]; then
+              rm -f -- "$staged_cfg"
+            fi
+          }
+          trap cleanup EXIT
+
+          args=(lint --reporter github-actions-logging --no-cache)
+
+          if [ "$USE_DEFAULT_CONFIG" = "true" ]; then
+            # Stage the shared default config inside the target working directory so SwiftLint
+            # resolves relative `excluded:` paths (e.g. Pods, .build, DerivedData) against this
+            # repository instead of RUNNER_TEMP. mktemp creates an unpredictable O_EXCL file and
+            # the EXIT trap guarantees cleanup.
+            staged_cfg="$(pwd -P)/$(basename "$(mktemp ./.swiftlint-frazzled-default.XXXXXX)")"
+            cp "$default_cfg" "$staged_cfg"
+            args+=(--config "$staged_cfg")
+            if [ -n "$CONFIG_PATH" ] && [ -f "$CONFIG_PATH" ]; then
+              echo "Layering repo-local SwiftLint config '$CONFIG_PATH' on top of curated defaults."
+              args+=(--config "$CONFIG_PATH")
+            elif [ -n "$CONFIG_PATH" ] && [ "$CONFIG_PATH" != ".swiftlint.yml" ]; then
+              echo "::error::SwiftLint config '$CONFIG_PATH' not found in '$WORKING_DIR'."
+              exit 1
+            else
+              echo "Using curated strict default SwiftLint config (no repo-local .swiftlint.yml found)."
+            fi
+          else
+            if [ -z "$CONFIG_PATH" ] || [ ! -f "$CONFIG_PATH" ]; then
+              echo "::error::use-default-config is false, but SwiftLint config '$CONFIG_PATH' was not found in '$WORKING_DIR'."
+              exit 1
+            fi
+            echo "Using repo-local SwiftLint config '$CONFIG_PATH' only."
+            args+=(--config "$CONFIG_PATH")
+          fi
+
+          if [ -n "$BASELINE_PATH" ]; then
+            if [ ! -f "$BASELINE_PATH" ]; then
+              echo "::error::SwiftLint baseline '$BASELINE_PATH' not found in '$WORKING_DIR'."
+              exit 1
+            fi
+            echo "Applying SwiftLint baseline '$BASELINE_PATH'."
+            args+=(--baseline "$BASELINE_PATH")
+          fi
+
+          if [ "$WARN_ONLY" = "true" ]; then
+            args+=(--lenient)
+          elif [ "$STRICT_MODE" = "true" ]; then
+            args+=(--strict)
+          fi
+
+          if [ -n "$LINT_PATHS" ]; then
+            while IFS= read -r path; do
+              [ -n "$path" ] && args+=("$path")
+            done <<< "$LINT_PATHS"
+          fi
+
+          "$RUNNER_TEMP/swiftlint-bin/swiftlint" "${args[@]}"

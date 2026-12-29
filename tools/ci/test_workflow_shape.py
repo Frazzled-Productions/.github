@@ -76,6 +76,53 @@ class Shape(unittest.TestCase):
         self.assertRegex(text, r"actions/upload-artifact@[0-9a-f]{40}")
         self.assertNotIn("xcodebuild", text)
 
+    def test_code_quality_workflows_pin_actions_permissions_and_runners(self):
+        for name in ("swiftlint.yml", "swiftformat.yml", "periphery.yml", "knip.yml"):
+            text = (WORKFLOWS / name).read_text(encoding="utf-8")
+            self.assertIn("workflow_call:", text, name)
+            self.assertIn("permissions:\n  contents: read\n", text, name)
+            jobs = text.split("\njobs:\n", 1)[1]
+            self.assertIsNone(re.search(r"^    if:", jobs, re.M), name)
+            for m in re.finditer(r"^\s*-?\s*uses:\s*([^\s#]+)", jobs, re.M):
+                ref = m.group(1)
+                self.assertRegex(ref, r"@[0-9a-f]{40}$", f"{name}: unpinned action {ref}")
+            self.assertIn("persist-credentials: false", text, name)
+            for m in re.finditer(r"run:\s*\|\n((?:          .*\n|\n)*)", jobs):
+                self.assertNotIn("${{ inputs.", m.group(1), f"{name}: direct inputs interpolation in run:")
+
+        for name in ("swiftlint.yml", "swiftformat.yml"):
+            text = (WORKFLOWS / name).read_text(encoding="utf-8")
+            self.assertIn("vars.LIGHT_RUNNER", text, name)
+
+        swiftlint = (WORKFLOWS / "swiftlint.yml").read_text(encoding="utf-8")
+        self.assertIn("mktemp ./.swiftlint-frazzled-default.XXXXXX", swiftlint)
+        self.assertIn("trap cleanup EXIT", swiftlint)
+        self.assertIn("--config .swiftlint-default.tmp.yml --config .swiftlint.yml", swiftlint)
+
+        periphery = (WORKFLOWS / "periphery.yml").read_text(encoding="utf-8")
+        self.assertIn('["self-hosted", "macOS", "ARM64"]', periphery)
+        self.assertIn("with-build-lock.sh", periphery)
+        self.assertIn("--baseline", periphery)
+
+        knip = (WORKFLOWS / "knip.yml").read_text(encoding="utf-8")
+        self.assertIn("default: 'ubuntu-latest'", knip)
+        self.assertIn("actions/setup-node@", knip)
+
+    def test_swiftlint_default_config_blocks_core_hazards_and_allows_local_layering(self):
+        cfg = (WORKFLOWS.parents[1] / "tools/ci/swiftlint-default.yml").read_text(encoding="utf-8")
+        self.assertNotIn("only_rules:", cfg)
+        for token in (
+            "force_unwrapping",
+            "force_cast",
+            "force_try",
+            "function_body_length",
+            "type_body_length",
+            "file_length",
+            "swallowed_try_optional",
+            "empty_catch_block",
+        ):
+            self.assertIn(token, cfg)
+
 
 if __name__ == "__main__":
     unittest.main()

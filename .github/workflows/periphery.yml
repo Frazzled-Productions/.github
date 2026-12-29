@@ -1,0 +1,312 @@
+name: Periphery dead-code scan (reusable)
+
+# Runs a pinned, checksum-verified Periphery binary to detect unused Swift declarations,
+# properties, parameters and imports across Xcode projects or SwiftPM packages.
+#
+# Baseline ratchet: pass `baseline: .periphery-baseline.json` (generated locally with
+# `periphery scan ... --write-baseline .periphery-baseline.json`) so existing dead-code debt is
+# filtered out and never blocks PRs, while any newly introduced dead code fails loudly under
+# `--strict`.
+#
+# Defaults to the caller's self-hosted Mac runner (["self-hosted", "macOS", "ARM64"]) so Xcode
+# projects incur zero paid GitHub macOS minutes, and wraps build-invoking scans in
+# tools/ios/with-build-lock.sh (which falls back with a warning on GitHub-hosted macos-latest).
+#
+# Consumer (thin caller in an iOS repo's .github/workflows/periphery.yml):
+#
+#   name: Periphery
+#   on:
+#     pull_request:
+#     push:
+#       branches: [main]
+#   permissions:
+#     contents: read
+#   jobs:
+#     periphery:
+#       uses: Frazzled-Productions/.github/.github/workflows/periphery.yml@v1
+#       with:
+#         project: LoopYear.xcodeproj
+#         schemes: LoopYear
+#         baseline: .periphery-baseline.json
+#         build-arguments: -destination "generic/platform=iOS Simulator" CODE_SIGNING_ALLOWED=NO
+#
+# The job has no `if:` so it is safe as a required check.
+
+on:
+  workflow_call:
+    inputs:
+      working-directory:
+        description: Directory to scan from (relative to the repository root).
+        type: string
+        default: '.'
+      config:
+        description: Path to repo-local Periphery config (relative to working-directory). Auto-loaded if present.
+        type: string
+        default: '.periphery.yml'
+      project:
+        description: Optional path to .xcodeproj or .xcworkspace (omit for SwiftPM packages or when configured in .periphery.yml).
+        type: string
+        default: ''
+      schemes:
+        description: Optional comma- or newline-separated Xcode schemes to build and scan.
+        type: string
+        default: ''
+      baseline:
+        description: Optional path to a Periphery baseline JSON file (relative to working-directory) for ratcheting existing dead code.
+        type: string
+        default: ''
+      fail-on-missing-baseline:
+        description: Fail when baseline is specified but the file does not exist (false logs a warning and scans without a baseline).
+        type: boolean
+        default: true
+      strict:
+        description: Exit non-zero when unused code outside the baseline is found (--strict). Ignored when warn-only is true.
+        type: boolean
+        default: true
+      warn-only:
+        description: Report findings as GitHub Actions annotations without failing the job.
+        type: boolean
+        default: false
+      retain-public:
+        description: Retain all public declarations (--retain-public), recommended for frameworks and libraries.
+        type: boolean
+        default: false
+      retain-swift-ui-previews:
+        description: Retain SwiftUI previews (--retain-swift-ui-previews).
+        type: boolean
+        default: true
+      retain-codable-properties:
+        description: Retain properties on Codable types (--retain-codable-properties).
+        type: boolean
+        default: true
+      exclude-tests:
+        description: Exclude test targets from indexing (--exclude-tests).
+        type: boolean
+        default: false
+      index-exclude:
+        description: Optional newline-separated source file globs to exclude from indexing.
+        type: string
+        default: ''
+      report-exclude:
+        description: Optional newline-separated source file globs to exclude from reporting.
+        type: string
+        default: ''
+      skip-build:
+        description: Skip building the project (--skip-build); pair with index-store-path when reusing a build.
+        type: boolean
+        default: false
+      index-store-path:
+        description: Optional prebuilt index store path (--index-store-path, implies --skip-build).
+        type: string
+        default: ''
+      build-arguments:
+        description: Optional extra arguments passed after `--` to xcodebuild or swift build (parsed safely with shlex, no shell eval).
+        type: string
+        default: ''
+      use-build-lock:
+        description: Acquire the host Xcode build lock (tools/ios/with-build-lock.sh) when Periphery invokes a build.
+        type: boolean
+        default: true
+      periphery-version:
+        description: Pinned Periphery release version.
+        type: string
+        default: '3.8.0'
+      periphery-sha256-darwin:
+        description: SHA-256 of periphery-<version>.zip for periphery-version.
+        type: string
+        default: '07d4e286e31dd79164df39097e0b59f533c94badbe18158464a455ea88a166d7'
+      job-name:
+        description: Display name for this job (useful when matching a required status check name).
+        type: string
+        default: Periphery dead-code scan
+      runs-on:
+        description: Runner labels as a JSON array, JSON string or raw label (e.g. macos-latest). Defaults to the self-hosted Mac Xcode runner.
+        type: string
+        default: '["self-hosted", "macOS", "ARM64"]'
+      timeout-minutes:
+        description: Job timeout in minutes (includes up to 60 minutes waiting for the host build lock on self-hosted Macs).
+        type: number
+        default: 75
+
+permissions:
+  contents: read
+
+jobs:
+  periphery:
+    name: ${{ inputs.job-name }}
+    runs-on: ${{ (startsWith(inputs.runs-on, '[') || startsWith(inputs.runs-on, '"')) && fromJSON(inputs.runs-on) || inputs.runs-on }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    steps:
+      - name: Fetch the shared OpenSpec tools at this workflow's commit
+        env:
+          # job.workflow_repository and job.workflow_sha name this reusable workflow's own repository and
+          # commit (GitHub's contexts reference). Read through toJSON(job) because actionlint 1.7.12
+          # does not know those two properties yet.
+          JOB_CONTEXT: ${{ toJSON(job) }}
+        run: |
+          set -euo pipefail
+          TOOLS_REPO=$(python3 -c 'import json, os; print(json.loads(os.environ["JOB_CONTEXT"]).get("workflow_repository") or "")')
+          TOOLS_SHA=$(python3 -c 'import json, os; print(json.loads(os.environ["JOB_CONTEXT"]).get("workflow_sha") or "")')
+          [[ "$TOOLS_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { echo "::error::job.workflow_repository is '$TOOLS_REPO', not owner/repo."; exit 1; }
+          [[ "$TOOLS_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::job.workflow_sha is '$TOOLS_SHA', not a SHA."; exit 1; }
+          tools="$RUNNER_TEMP/frazzled-openspec-tools"
+          rm -rf "$tools" && git init -q "$tools"
+          git -C "$tools" fetch -q --depth 1 "$GITHUB_SERVER_URL/$TOOLS_REPO" "$TOOLS_SHA"
+          git -C "$tools" checkout -q --detach FETCH_HEAD
+          # job.workflow_sha is the commit, or the tag object when the caller references an annotated tag.
+          # Either way it names exactly one commit, and that must be what is checked out.
+          want=$(git -C "$tools" rev-parse --verify --quiet "$TOOLS_SHA^{commit}") || { echo "::error::$TOOLS_SHA does not name a commit."; exit 1; }
+          if [ "$(git -C "$tools" rev-parse "FETCH_HEAD^{commit}")" != "$want" ] || [ "$(git -C "$tools" rev-parse HEAD)" != "$want" ]; then
+            echo "::error::Fetched the wrong tools commit."; exit 1
+          fi
+          echo "Shared tools: $TOOLS_REPO at $want (job.workflow_sha $TOOLS_SHA)"
+
+      - name: Install pinned Periphery
+        env:
+          VERSION: ${{ inputs.periphery-version }}
+          SHA256_DARWIN: ${{ inputs.periphery-sha256-darwin }}
+        run: |
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP/periphery-bin" && mkdir -p "$RUNNER_TEMP/periphery-bin"
+          bash "$RUNNER_TEMP/frazzled-openspec-tools/tools/ci/periphery-install.sh" \
+            "$VERSION" "$SHA256_DARWIN" "$RUNNER_TEMP/periphery-bin"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run Periphery scan
+        env:
+          WORKING_DIR: ${{ inputs.working-directory }}
+          CONFIG_PATH: ${{ inputs.config }}
+          PROJECT_PATH: ${{ inputs.project }}
+          SCHEMES: ${{ inputs.schemes }}
+          BASELINE_PATH: ${{ inputs.baseline }}
+          FAIL_ON_MISSING_BASELINE: ${{ inputs.fail-on-missing-baseline }}
+          STRICT_MODE: ${{ inputs.strict }}
+          WARN_ONLY: ${{ inputs.warn-only }}
+          RETAIN_PUBLIC: ${{ inputs.retain-public }}
+          RETAIN_SWIFTUI_PREVIEWS: ${{ inputs.retain-swift-ui-previews }}
+          RETAIN_CODABLE_PROPERTIES: ${{ inputs.retain-codable-properties }}
+          EXCLUDE_TESTS: ${{ inputs.exclude-tests }}
+          INDEX_EXCLUDE: ${{ inputs.index-exclude }}
+          REPORT_EXCLUDE: ${{ inputs.report-exclude }}
+          SKIP_BUILD: ${{ inputs.skip-build }}
+          INDEX_STORE_PATH: ${{ inputs.index-store-path }}
+          BUILD_ARGUMENTS: ${{ inputs.build-arguments }}
+          USE_BUILD_LOCK: ${{ inputs.use-build-lock }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import re
+          import shlex
+          import subprocess
+          import sys
+
+          def env_bool(name):
+              return os.environ.get(name, "").strip().lower() == "true"
+
+          def split_lines(raw):
+              return [line.strip() for line in raw.splitlines() if line.strip()]
+
+          def split_schemes(raw):
+              return [part.strip() for part in re.split(r"[\n,]+", raw) if part.strip()]
+
+          working_dir = pathlib.Path(os.environ["WORKING_DIR"]).resolve()
+          if not working_dir.is_dir():
+              print(f"::error::Working directory '{working_dir}' does not exist.")
+              sys.exit(1)
+          os.chdir(working_dir)
+
+          runner_temp = pathlib.Path(os.environ["RUNNER_TEMP"])
+          periphery_bin = str(runner_temp / "periphery-bin" / "periphery")
+          lock_script = str(runner_temp / "frazzled-openspec-tools" / "tools" / "ios" / "with-build-lock.sh")
+
+          cmd = [
+              periphery_bin,
+              "scan",
+              "--format", "github-actions",
+              "--relative-results",
+              "--disable-update-check",
+          ]
+
+          config_path = os.environ.get("CONFIG_PATH", "").strip()
+          if config_path:
+              if pathlib.Path(config_path).is_file():
+                  print(f"Using Periphery config '{config_path}'.")
+                  cmd += ["--config", config_path]
+              elif config_path != ".periphery.yml":
+                  print(f"::error::Periphery config '{config_path}' not found in '{working_dir}'.")
+                  sys.exit(1)
+
+          project_path = os.environ.get("PROJECT_PATH", "").strip()
+          if project_path:
+              cmd += ["--project", project_path]
+
+          schemes = split_schemes(os.environ.get("SCHEMES", ""))
+          if schemes:
+              cmd += ["--schemes", ",".join(schemes)]
+
+          baseline_path = os.environ.get("BASELINE_PATH", "").strip()
+          if baseline_path:
+              if pathlib.Path(baseline_path).is_file():
+                  print(f"Applying Periphery baseline ratchet '{baseline_path}'.")
+                  cmd += ["--baseline", baseline_path]
+              elif env_bool("FAIL_ON_MISSING_BASELINE"):
+                  print(
+                      f"::error::Periphery baseline '{baseline_path}' not found in '{working_dir}'. "
+                      f"Generate it locally with `periphery scan ... --write-baseline {baseline_path}` "
+                      "or set fail-on-missing-baseline: false."
+                  )
+                  sys.exit(1)
+              else:
+                  print(f"::warning::Periphery baseline '{baseline_path}' not found; scanning without a baseline.")
+
+          if env_bool("RETAIN_PUBLIC"):
+              cmd.append("--retain-public")
+          if env_bool("RETAIN_SWIFTUI_PREVIEWS"):
+              cmd.append("--retain-swift-ui-previews")
+          if env_bool("RETAIN_CODABLE_PROPERTIES"):
+              cmd.append("--retain-codable-properties")
+          if env_bool("EXCLUDE_TESTS"):
+              cmd.append("--exclude-tests")
+
+          for glob in split_lines(os.environ.get("INDEX_EXCLUDE", "")):
+              cmd += ["--index-exclude", glob]
+          for glob in split_lines(os.environ.get("REPORT_EXCLUDE", "")):
+              cmd += ["--report-exclude", glob]
+
+          skip_build = env_bool("SKIP_BUILD")
+          index_store_path = os.environ.get("INDEX_STORE_PATH", "").strip()
+          if index_store_path:
+              cmd += ["--index-store-path", index_store_path]
+              skip_build = True
+          elif skip_build:
+              cmd.append("--skip-build")
+
+          if not env_bool("WARN_ONLY") and env_bool("STRICT_MODE"):
+              cmd.append("--strict")
+
+          build_args_raw = os.environ.get("BUILD_ARGUMENTS", "").strip()
+          if build_args_raw:
+              cmd.append("--")
+              cmd += shlex.split(build_args_raw)
+
+          if env_bool("USE_BUILD_LOCK") and not skip_build:
+              repo = os.environ.get("GITHUB_REPOSITORY", "repo")
+              full_cmd = ["bash", lock_script, "--label", f"periphery/{repo}", "--", *cmd]
+          else:
+              full_cmd = cmd
+
+          print("+", " ".join(shlex.quote(arg) for arg in full_cmd), flush=True)
+          rc = subprocess.run(full_cmd, check=False).returncode
+          if rc != 0:
+              hint = (
+                  f" Remove the unused code or refresh '{baseline_path}' if intentionally deferred."
+                  if baseline_path
+                  else " Remove the unused code or commit a baseline with --write-baseline."
+              )
+              print(f"::error::Periphery scan failed with exit code {rc}.{hint}")
+              sys.exit(rc)
+          PY

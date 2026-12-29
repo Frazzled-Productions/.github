@@ -1,0 +1,180 @@
+name: SwiftFormat (reusable)
+
+# Runs a pinned, checksum-verified SwiftFormat binary in `--lint` mode against a Swift/iOS
+# repository, honouring repo-local `.swiftformat` configuration files (including nested overrides).
+# Fails cleanly when any Swift file diverges from the configured format.
+#
+# Runs on the organisation's light pool (vars.LIGHT_RUNNER) or GitHub-hosted ubuntu-latest on
+# public repos, with no Mac Xcode runner or build lock required.
+#
+# Consumer (thin caller in the repo's .github/workflows/swiftformat.yml):
+#
+#   name: SwiftFormat
+#   on:
+#     pull_request:
+#     push:
+#       branches: [main]
+#   permissions:
+#     contents: read
+#   jobs:
+#     swiftformat:
+#       uses: Frazzled-Productions/.github/.github/workflows/swiftformat.yml@v1
+#
+# The job has no `if:` so it is safe as a required check.
+
+on:
+  workflow_call:
+    inputs:
+      working-directory:
+        description: Directory to check from (relative to the repository root).
+        type: string
+        default: '.'
+      paths:
+        description: Optional newline-separated files or directories to check (relative to working-directory). Empty checks the whole working-directory.
+        type: string
+        default: ''
+      config:
+        description: Path to repo-local SwiftFormat config (relative to working-directory). Used as --base-config when present so nested .swiftformat files still apply.
+        type: string
+        default: '.swiftformat'
+      swift-version:
+        description: Optional Swift version override passed via --swift-version (leave empty to use .swiftformat or .swift-version).
+        type: string
+        default: ''
+      exclude:
+        description: Comma-separated paths/globs to exclude. Set to empty string to rely purely on .swiftformat exclusions.
+        type: string
+        default: '.build,DerivedData,SourcePackages,.swiftpm,Pods,Carthage,node_modules'
+      warn-only:
+        description: Emit formatting annotations without failing the job (--lenient).
+        type: boolean
+        default: false
+      swiftformat-version:
+        description: Pinned SwiftFormat release version.
+        type: string
+        default: '0.64.8'
+      swiftformat-sha256-linux-x64:
+        description: SHA-256 of swiftformat_linux.zip for swiftformat-version.
+        type: string
+        default: '948ceac1e546861725c884027d67af936ceeea0e28ef52d269893e625559ce32'
+      swiftformat-sha256-linux-arm64:
+        description: SHA-256 of swiftformat_linux_aarch64.zip for swiftformat-version.
+        type: string
+        default: 'ea69b64331f3ea01a508198fee2eb62c1888ac2af1e20e07a3b85458428db996'
+      swiftformat-sha256-darwin:
+        description: SHA-256 of swiftformat.zip for swiftformat-version.
+        type: string
+        default: '0e72c4bbd35c795723fcb1d9baf672eecac1a9569fed1bd8afc2f79f0c0ce67b'
+      job-name:
+        description: Display name for this job (useful when matching a required status check name).
+        type: string
+        default: SwiftFormat
+      runs-on:
+        description: Runner labels as a JSON array or JSON string, or one raw label. Empty means vars.LIGHT_RUNNER, else ubuntu-latest.
+        type: string
+        default: ''
+      timeout-minutes:
+        description: Job timeout in minutes.
+        type: number
+        default: 10
+
+permissions:
+  contents: read
+
+jobs:
+  swiftformat:
+    name: ${{ inputs.job-name }}
+    runs-on: ${{ inputs.runs-on == '' && fromJSON(vars.LIGHT_RUNNER || '"ubuntu-latest"') || (startsWith(inputs.runs-on, '[') || startsWith(inputs.runs-on, '"')) && fromJSON(inputs.runs-on) || inputs.runs-on }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    steps:
+      - name: Fetch the shared OpenSpec tools at this workflow's commit
+        env:
+          # job.workflow_repository and job.workflow_sha name this reusable workflow's own repository and
+          # commit (GitHub's contexts reference). Read through toJSON(job) because actionlint 1.7.12
+          # does not know those two properties yet.
+          JOB_CONTEXT: ${{ toJSON(job) }}
+        run: |
+          set -euo pipefail
+          TOOLS_REPO=$(python3 -c 'import json, os; print(json.loads(os.environ["JOB_CONTEXT"]).get("workflow_repository") or "")')
+          TOOLS_SHA=$(python3 -c 'import json, os; print(json.loads(os.environ["JOB_CONTEXT"]).get("workflow_sha") or "")')
+          [[ "$TOOLS_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { echo "::error::job.workflow_repository is '$TOOLS_REPO', not owner/repo."; exit 1; }
+          [[ "$TOOLS_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::job.workflow_sha is '$TOOLS_SHA', not a SHA."; exit 1; }
+          tools="$RUNNER_TEMP/frazzled-openspec-tools"
+          rm -rf "$tools" && git init -q "$tools"
+          git -C "$tools" fetch -q --depth 1 "$GITHUB_SERVER_URL/$TOOLS_REPO" "$TOOLS_SHA"
+          git -C "$tools" checkout -q --detach FETCH_HEAD
+          # job.workflow_sha is the commit, or the tag object when the caller references an annotated tag.
+          # Either way it names exactly one commit, and that must be what is checked out.
+          want=$(git -C "$tools" rev-parse --verify --quiet "$TOOLS_SHA^{commit}") || { echo "::error::$TOOLS_SHA does not name a commit."; exit 1; }
+          if [ "$(git -C "$tools" rev-parse "FETCH_HEAD^{commit}")" != "$want" ] || [ "$(git -C "$tools" rev-parse HEAD)" != "$want" ]; then
+            echo "::error::Fetched the wrong tools commit."; exit 1
+          fi
+          echo "Shared tools: $TOOLS_REPO at $want (job.workflow_sha $TOOLS_SHA)"
+
+      - name: Install pinned SwiftFormat
+        env:
+          VERSION: ${{ inputs.swiftformat-version }}
+          SHA256_LINUX_X64: ${{ inputs.swiftformat-sha256-linux-x64 }}
+          SHA256_LINUX_ARM64: ${{ inputs.swiftformat-sha256-linux-arm64 }}
+          SHA256_DARWIN: ${{ inputs.swiftformat-sha256-darwin }}
+        run: |
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP/swiftformat-bin" && mkdir -p "$RUNNER_TEMP/swiftformat-bin"
+          bash "$RUNNER_TEMP/frazzled-openspec-tools/tools/ci/swiftformat-install.sh" \
+            "$VERSION" "$SHA256_LINUX_X64" "$SHA256_LINUX_ARM64" "$SHA256_DARWIN" \
+            "$RUNNER_TEMP/swiftformat-bin"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run SwiftFormat lint
+        env:
+          WORKING_DIR: ${{ inputs.working-directory }}
+          FORMAT_PATHS: ${{ inputs.paths }}
+          CONFIG_PATH: ${{ inputs.config }}
+          SWIFT_VERSION: ${{ inputs.swift-version }}
+          EXCLUDE_PATHS: ${{ inputs.exclude }}
+          WARN_ONLY: ${{ inputs.warn-only }}
+        run: |
+          set -euo pipefail
+          cd "$WORKING_DIR"
+
+          args=(--lint --reporter github-actions-log --relative-paths --cache ignore)
+
+          if [ -n "$CONFIG_PATH" ] && [ -f "$CONFIG_PATH" ]; then
+            echo "Using SwiftFormat config '$CONFIG_PATH'."
+            args+=(--base-config "$CONFIG_PATH")
+          elif [ -n "$CONFIG_PATH" ] && [ "$CONFIG_PATH" != ".swiftformat" ]; then
+            echo "::error::SwiftFormat config '$CONFIG_PATH' not found in '$WORKING_DIR'."
+            exit 1
+          else
+            echo "No repo-local .swiftformat found; using SwiftFormat defaults."
+          fi
+
+          if [ -n "$SWIFT_VERSION" ]; then
+            args+=(--swift-version "$SWIFT_VERSION")
+          fi
+
+          if [ -n "$EXCLUDE_PATHS" ]; then
+            args+=(--exclude "$EXCLUDE_PATHS")
+          fi
+
+          if [ "$WARN_ONLY" = "true" ]; then
+            args+=(--lenient)
+          fi
+
+          targets=()
+          if [ -n "$FORMAT_PATHS" ]; then
+            while IFS= read -r path; do
+              [ -n "$path" ] && targets+=("$path")
+            done <<< "$FORMAT_PATHS"
+          fi
+          if [ "${#targets[@]}" -eq 0 ]; then
+            targets=(.)
+          fi
+
+          if ! "$RUNNER_TEMP/swiftformat-bin/swiftformat" "${args[@]}" "${targets[@]}"; then
+            echo "::error::SwiftFormat found formatting differences. Run 'swiftformat .' locally and commit the result."
+            exit 1
+          fi

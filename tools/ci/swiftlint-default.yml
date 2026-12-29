@@ -1,0 +1,89 @@
+# Curated strict default SwiftLint configuration for Frazzled-Productions repos.
+# Layered beneath any repo-local .swiftlint.yml via `--config <default> --config <local>`.
+#
+# Deliberately uses opt_in_rules + disabled_rules + custom_rules (never only_rules) so a caller's
+# local .swiftlint.yml can add custom_rules, opt_in_rules, disabled_rules or threshold overrides
+# cleanly. Pure formatting rules are left to SwiftFormat to avoid conflicting diagnostics.
+
+opt_in_rules:
+  - closure_body_length
+  - fatal_error_message
+  - force_unwrapping
+  - implicitly_unwrapped_optional
+
+disabled_rules:
+  # Formatting and style rules owned by SwiftFormat or prone to noisy false positives.
+  - colon
+  - comma
+  - identifier_name
+  - line_length
+  - nesting
+  - opening_brace
+  - statement_position
+  - todo
+  - trailing_newline
+  - trailing_whitespace
+  - vertical_whitespace
+
+# Block force operations.
+force_unwrapping:
+  severity: error
+force_cast:
+  severity: error
+force_try:
+  severity: error
+fatal_error_message:
+  severity: error
+implicitly_unwrapped_optional:
+  mode: all_except_iboutlets
+  severity: warning
+
+# Block giant bodies and excessive branching complexity.
+function_body_length:
+  warning: 60
+  error: 100
+type_body_length:
+  warning: 300
+  error: 500
+file_length:
+  warning: 500
+  error: 800
+  ignore_comment_only_lines: true
+closure_body_length:
+  warning: 40
+  error: 80
+cyclomatic_complexity:
+  warning: 12
+  error: 20
+
+custom_rules:
+  swallowed_try_optional:
+    name: "Swallowed try?"
+    regex: '(?m)^\s*(?:_\s*=\s*)?try\?\s+'
+    excluded_match_kinds:
+      - comment
+      - doccomment
+      - string
+    message: "Do not silently discard errors with a standalone try?; handle, propagate or log the error."
+    severity: error
+
+  empty_catch_block:
+    name: "Empty catch block"
+    regex: '\bcatch\b[^{]*\{\s*\}'
+    excluded_match_kinds:
+      - comment
+      - doccomment
+      - string
+    message: "Do not silently swallow errors in an empty catch block; handle or log the error."
+    severity: error
+
+excluded:
+  - .build
+  - .swiftpm
+  - Carthage
+  - DerivedData
+  - Packages
+  - Pods
+  - SourcePackages
+  - fastlane
+  - node_modules

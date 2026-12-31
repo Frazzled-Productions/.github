@@ -13,9 +13,11 @@ name: CI (reusable)
 #         test: npm test
 #         build: npm run build
 #
-# Any step whose input is left empty is skipped. Private consumer repos must be
-# allowed to use this workflow: in this (.github) repo's Settings -> Actions ->
-# General -> Access, allow access from repositories in the organisation.
+# Any step whose input is left empty is skipped. Empty `runs-on` routes to the organisation's
+# LIGHT_RUNNER variable (the self-hosted hexos pool on private repos) or GitHub-hosted
+# ubuntu-latest on public repos. Private consumer repos must be allowed to use this workflow: in
+# this (.github) repo's Settings -> Actions -> General -> Access, allow access from repositories
+# in the organisation.
 
 on:
   workflow_call:
@@ -41,13 +43,17 @@ on:
       build:
         type: string
         default: ''
+      runs-on:
+        description: Runner labels as a JSON array or JSON string, or one raw label. Empty means vars.LIGHT_RUNNER, else ubuntu-latest.
+        type: string
+        default: ''
 
 permissions:
   contents: read
 
 jobs:
   ci:
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runs-on == '' && fromJSON(vars.LIGHT_RUNNER || '"ubuntu-latest"') || (startsWith(inputs.runs-on, '[') || startsWith(inputs.runs-on, '"')) && fromJSON(inputs.runs-on) || inputs.runs-on }}
     defaults:
       run:
         working-directory: ${{ inputs.working-directory }}

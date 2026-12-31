@@ -90,7 +90,7 @@ class Shape(unittest.TestCase):
             for m in re.finditer(r"run:\s*\|\n((?:          .*\n|\n)*)", jobs):
                 self.assertNotIn("${{ inputs.", m.group(1), f"{name}: direct inputs interpolation in run:")
 
-        for name in ("swiftlint.yml", "swiftformat.yml"):
+        for name in ("swiftlint.yml", "swiftformat.yml", "knip.yml"):
             text = (WORKFLOWS / name).read_text(encoding="utf-8")
             self.assertIn("vars.LIGHT_RUNNER", text, name)
 
@@ -105,8 +105,31 @@ class Shape(unittest.TestCase):
         self.assertIn("--baseline", periphery)
 
         knip = (WORKFLOWS / "knip.yml").read_text(encoding="utf-8")
-        self.assertIn("default: 'ubuntu-latest'", knip)
+        self.assertIn("default: ''", knip)
         self.assertIn("actions/setup-node@", knip)
+
+    def test_non_xcode_reusable_workflows_default_to_light_runner(self):
+        # Every non-Xcode reusable workflow must default to vars.LIGHT_RUNNER (so private callers
+        # land on the self-hosted hexos pool instead of burning GitHub-hosted minutes) and fall
+        # back to ubuntu-latest for public callers.
+        xcode_workflows = {"ios-ci.yml", "ios-testflight.yml", "periphery.yml"}
+        checked = []
+        for path in sorted(WORKFLOWS.glob("*.yml")):
+            text = path.read_text(encoding="utf-8")
+            if "workflow_call:" not in text or path.name in xcode_workflows:
+                continue
+            checked.append(path.name)
+            jobs = text.split("\njobs:\n", 1)[1]
+            runs_on_lines = re.findall(r"^\s+runs-on:\s*(.+)$", jobs, re.M)
+            self.assertTrue(runs_on_lines, f"{path.name}: no runs-on lines found")
+            for expr in runs_on_lines:
+                self.assertIn("vars.LIGHT_RUNNER", expr, f"{path.name}: job runs-on {expr!r} bypasses vars.LIGHT_RUNNER")
+            self.assertRegex(
+                text,
+                r"      runs-on:\n(?:        .*\n)*?        default: ''\n",
+                f"{path.name}: runs-on input must default to ''",
+            )
+        self.assertGreaterEqual(len(checked), 20)
 
     def test_swiftlint_default_config_blocks_core_hazards_and_allows_local_layering(self):
         cfg = (WORKFLOWS.parents[1] / "tools/ci/swiftlint-default.yml").read_text(encoding="utf-8")

@@ -2,8 +2,9 @@ name: Knip dead-code scan (reusable)
 
 # Runs Knip to detect unused files, unused exports, unused types and unused dependencies in
 # TypeScript, JavaScript and Next.js repositories. Fast (~2 seconds after dependency install) on
-# ubuntu-latest with automatic lockfile detection (npm, pnpm, yarn), configurable working
-# directory, and optional warn-only or strict mode.
+# the organisation's light pool (vars.LIGHT_RUNNER) or GitHub-hosted ubuntu-latest on public repos,
+# with automatic lockfile detection (npm, pnpm, yarn), configurable working directory, and optional
+# warn-only or strict mode.
 #
 # Consumer (thin caller in a web repo's .github/workflows/knip.yml):
 #
@@ -93,9 +94,9 @@ on:
         type: string
         default: Knip dead-code scan
       runs-on:
-        description: Runner labels as a raw label, JSON string or JSON array. Defaults to ubuntu-latest.
+        description: Runner labels as a JSON array or JSON string, or one raw label. Empty means vars.LIGHT_RUNNER, else ubuntu-latest.
         type: string
-        default: 'ubuntu-latest'
+        default: ''
       timeout-minutes:
         description: Job timeout in minutes.
         type: number
@@ -107,7 +108,7 @@ permissions:
 jobs:
   knip:
     name: ${{ inputs.job-name }}
-    runs-on: ${{ (startsWith(inputs.runs-on, '[') || startsWith(inputs.runs-on, '"')) && fromJSON(inputs.runs-on) || inputs.runs-on }}
+    runs-on: ${{ inputs.runs-on == '' && fromJSON(vars.LIGHT_RUNNER || '"ubuntu-latest"') || (startsWith(inputs.runs-on, '[') || startsWith(inputs.runs-on, '"')) && fromJSON(inputs.runs-on) || inputs.runs-on }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

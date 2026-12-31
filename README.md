@@ -29,9 +29,9 @@ repository at the workflow's own commit, as the OpenSpec workflows do (below). T
 **`@main` pins.** plan-bee's `em-dash-check` and koinori-web's `em-dash-check` and `secret-scan`
 callers pin `@main`, so they get a merge here at once, before any tag moves.
 - **`ci.yml`** - parameterised CI (`workflow_call`): install + optional lint / typecheck / test / build,
-  configurable node version + working directory. Stack-agnostic (Next, Expo, plain Node).
-  **Unused:** no repo calls it (checked 2026-10-17). Kept as a starting point for the npm repos;
-  delete it if it is still uncalled at the next process review.
+  configurable node version, working directory and optional `runs-on` (defaults to the light route
+  `vars.LIGHT_RUNNER`, else `ubuntu-latest`). Stack-agnostic (Next, Expo, plain Node). Used by
+  `koinori-web`.
 
 Consumer (thin caller in the app repo's `.github/workflows/`):
 ```yaml
@@ -141,7 +141,8 @@ jobs:
   `index-store-path`, `build-arguments`, `use-build-lock`, `periphery-version`,
   `periphery-sha256-darwin`, `job-name`, `runs-on`, `timeout-minutes`.
 - **`knip.yml`** - fast (~2 s after install) Knip dead-file, unused-export and unused-dependency scan
-  for TypeScript, JavaScript and Next.js repositories, defaulting to `ubuntu-latest`. Auto-detects
+  for TypeScript, JavaScript and Next.js repositories, defaulting to the light route
+  (`vars.LIGHT_RUNNER`, else `ubuntu-latest`). Auto-detects
   npm, pnpm or yarn lockfiles, prefers repository-local `node_modules/.bin/knip` when present or runs
   pinned `knip@6.59.0`, and supports `working-directory`, `warn-only` (`--no-exit-code`), `strict`,
   `production`, `max-issues`, `include`/`exclude` and monorepo `workspace` filters.
@@ -149,7 +150,8 @@ jobs:
 ### Swift compiler warnings
 
 Use a clean build so incremental compilation cannot hide diagnostics. This job needs
-`contents: read`. The default runs `swift build` on Ubuntu. For Xcode, use a trusted,
+`contents: read`. The default runs `swift build` on the light route (`vars.LIGHT_RUNNER`,
+else `ubuntu-latest`). For Xcode, use a trusted,
 literal Bash command or a checked-in script. Never pass PR text as a command.
 
 ```yaml
@@ -205,7 +207,8 @@ jobs:
 Every route must return exactly 200 and non-empty Content-Security-Policy,
 Strict-Transport-Security, X-Frame-Options, X-Content-Type-Options, Referrer-Policy
 and Permissions-Policy headers. The check verifies presence only. Override either
-list with one entry per line. For example, a tutor-proxy Worker exposing a public
+list with one entry per line, and pass `runs-on` to override the light runner default
+(`vars.LIGHT_RUNNER`, else `ubuntu-latest`). For example, a tutor-proxy Worker exposing a public
 health endpoint could use the following inputs with its own deployed origin and policy.
 
 ```yaml

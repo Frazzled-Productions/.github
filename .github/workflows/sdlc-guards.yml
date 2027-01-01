@@ -5,7 +5,7 @@ name: SDLC programmatic guards (reusable)
 # Logic and tests: tools/ci/sdlc_guards.py and tools/ci/test_sdlc_guards.py, fetched from this
 # repository at the commit this workflow runs from (job.workflow_sha).
 #
-# Six guards:
+# Seven guards:
 #   1. openspec-oracle     Require a machine-verifiable oracle when changing OpenSpec proposal/tasks
 #   2. display-string-key  Flag SwiftUI display-string id key paths and formatted Swift Charts x-values
 #   3. hostile-decode      Flag Swift Dictionary(uniqueKeysWithValues:), unguarded Int(<double>),
@@ -13,11 +13,14 @@ name: SDLC programmatic guards (reusable)
 #   4. unicode-truncation  Flag TS/JS UTF-16 .slice(0, N) / .substring(0, N) on display strings
 #   5. pure-core-tests     Require paired test/invariant files when editing pure-core directories
 #   6. provider-agnostic   Flag hardcoded AI vendor/model names in workflows, scripts or openspec
+#   7. surface-ripple      Require a Surface Ripple checklist (all 8 downstream surfaces) or explicit
+#                          `Surface Ripple: none - <reason>` on user-facing app/web UI PRs
 #
 # Escape hatches:
 #   - Inline (same line or line above): `sdlc-guard-ignore: <reason>`
 #     or scoped to one rule: `sdlc-guard-ignore[<rule-id>]: <reason>`
 #   - PR body exemption for pure-core pairing: `invariant-exempt: <reason>`
+#   - PR body exemption for internal UI refactors: `Surface Ripple: none - <reason>`
 #
 # The job has no `if:`: a skipped job counts as passing a required check.
 #
@@ -59,6 +62,10 @@ on:
         default: ''
       provider-allowlist:
         description: Optional newline-separated path globs exempt from the provider-agnostic guard.
+        type: string
+        default: ''
+      ui-paths:
+        description: Optional newline-separated path globs overriding default user-facing UI detection for surface-ripple.
         type: string
         default: ''
       exclude:
@@ -140,6 +147,7 @@ jobs:
           DISABLE_RULES: ${{ inputs.disable-rules }}
           PURE_CORE_DIRS: ${{ inputs.pure-core-dirs }}
           PROVIDER_ALLOWLIST: ${{ inputs.provider-allowlist }}
+          UI_PATHS: ${{ inputs.ui-paths }}
           EXCLUDE: ${{ inputs.exclude }}
         run: |
           set -euo pipefail
@@ -170,7 +178,9 @@ jobs:
             --disable-rules "$DISABLE_RULES" \
             --pure-core-dirs "$PURE_CORE_DIRS" \
             --provider-allowlist "$PROVIDER_ALLOWLIST" \
+            --ui-paths "$UI_PATHS" \
             --exclude "$EXCLUDE" \
+            --event-name "$EVENT_NAME" \
             --event-path "$GITHUB_EVENT_PATH" \
             --summary-file "$GITHUB_STEP_SUMMARY" \
             --github-output "$GITHUB_OUTPUT"

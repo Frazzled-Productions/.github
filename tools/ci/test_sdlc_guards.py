@@ -439,6 +439,516 @@ class ProviderAgnosticGuardTests(unittest.TestCase):
         self.assertEqual(findings, [])
 
 
+class SurfaceRippleGuardTests(unittest.TestCase):
+    VALID_TABLE_BODY = """\
+## Summary
+Add craft switcher to the project detail sheet.
+
+## Surface Ripple
+
+| Surface | Status | Notes |
+|---|---|---|
+| Onboarding / Welcome flow | n/a | Craft selection happens after onboarding |
+| Paywall / Pricing | updated | Updated Pro tier bullet copy |
+| Settings / Defaults | n/a (uses existing default craft) | |
+| Exports / Share / Print | tracked #142 | Add craft badge to PDF export |
+| Widgets / Notifications / Intents | n/a | Widget shows active project count only |
+| Help / FAQ / Glossary / Empty states | updated | Added glossary entry for new craft |
+| App Store listing | tracked (Frazzled-Productions/ops#210) | Refresh screenshots before release |
+| Marketing website | tracked https://github.com/Frazzled-Productions/website/issues/88 | Update landing page copy |
+"""
+
+    VALID_BULLET_BODY = """\
+## Surface Ripple
+- **Onboarding:** n/a (no welcome flow changes)
+- **Paywall/Pricing:** updated - refreshed feature list
+- **Settings/Defaults:** n/a (no default changed)
+- **Exports/Share/Print:** tracked #123
+- **Widgets/Notifications/Intents:** n/a (widget unaffected)
+- **Help/FAQ/Glossary/Empty states:** updated
+- **App Store listing:** tracked (#124)
+- **Marketing website:** n/a (internal layout tweak)
+"""
+
+    VALID_NUMBERED_SKILL_BODY = """\
+### Surface Ripple Checklist
+1. Onboarding / Welcome flow - updated
+2. Paywall & Pro feature copy - n/a (not gated)
+3. Settings & Defaults - n/a (uses existing default)
+4. Exports / Share / Print / Keepsakes - tracked #301
+5. Widgets / Live Activities / Notifications / Intents - updated
+6. Help / FAQ / Glossary / Empty states - n/a (copy unchanged)
+7. App Store screenshots, description, keywords & What's New - tracked #302
+8. Marketing website / landing page (`frazzledproductions.com` / `koinori.com`) - n/a (landing page unaffected)
+"""
+
+    def test_passes_with_complete_table_bullet_and_numbered_sections(self):
+        diff = make_diff("App/Views/ProjectDetailView.swift", ["struct ProjectDetailView: View {}"])
+        for body in (self.VALID_TABLE_BODY, self.VALID_BULLET_BODY, self.VALID_NUMBERED_SKILL_BODY):
+            with self.subTest(body=body.splitlines()[0]):
+                findings = sdlc_guards.evaluate_diff(diff, rules=["surface-ripple"], pr_body=body)
+                self.assertEqual(findings, [])
+
+    def test_passes_with_numbered_column_table_and_checkbox_list(self):
+        diff = make_diff("src/components/PricingCard.tsx", ["export function PricingCard() { return <div />; }"])
+        numbered_table = """\
+## Surface Ripple
+| # | Surface | Status |
+|---|---|---|
+| 1 | Onboarding | n/a (no welcome change) |
+| 2 | Paywall / Pricing | `updated` |
+| 3 | Settings / Defaults | `n/a` (defaults unchanged) |
+| 4 | Exports / Share / Print | `tracked` #12 |
+| 5 | Widgets / Notifications / Intents | n/a (no widget impact) |
+| 6 | Help / FAQ / Glossary / Empty states | updated |
+| 7 | App Store listing | tracked (#13) |
+| 8 | Marketing website | updated |
+"""
+        checkbox_list = """\
+## Surface Ripple
+- [x] Onboarding: n/a (no onboarding step changed)
+- [x] Paywall / Pricing: updated
+- [x] Settings / Defaults: n/a (no new preference)
+- [x] Exports / Share / Print: tracked #44
+- [x] Widgets / Notifications / Intents: n/a (no widget copy changed)
+- [x] Help / FAQ / Glossary / Empty states: n/a (help text unchanged)
+- [x] App Store listing: n/a (no listing copy impact)
+- [x] Marketing website: tracked #45
+"""
+        self.assertEqual(sdlc_guards.evaluate_diff(diff, rules=["surface-ripple"], pr_body=numbered_table), [])
+        self.assertEqual(sdlc_guards.evaluate_diff(diff, rules=["surface-ripple"], pr_body=checkbox_list), [])
+
+    def test_passes_with_explicit_none_refactor_exemption(self):
+        diff = make_diff("App/Views/HeaderView.swift", ["let spacing: CGFloat = 12"])
+        em_dash = chr(0x2014)
+        bodies = [
+            "## Summary\nExtract helper.\n\nSurface Ripple: none - pure internal refactor extracting subview",
+            "Surface Ripple: none -- internal rename of private SwiftUI helper",
+            f"Surface Ripple: none {em_dash} internal layout refactor with zero user-facing change",
+            "## Surface Ripple\nnone - purely internal view decomposition, no UI behaviour change",
+        ]
+        for body in bodies:
+            with self.subTest(body=body):
+                findings = sdlc_guards.evaluate_diff(diff, rules=["surface-ripple"], pr_body=body)
+                self.assertEqual(findings, [])
+
+    def test_fails_when_section_missing_on_ios_web_css_strings_or_deleted_ui(self):
+        cases = [
+            make_diff("App/Views/PaywallView.swift", ["struct PaywallView: View {}"]),
+            make_diff("src/components/PricingBanner.tsx", ["export const PricingBanner = () => <section />;"]),
+            make_diff("app/pricing/page.tsx", ["export default function Pricing() { return <main />; }"]),
+            make_diff("src/styles/theme.css", [".card { padding: 16px; }"]),
+            make_diff("Koinori/Resources/Localizable.xcstrings", ['"welcome": "Hello"']),
+            (
+                "diff --git a/App/Views/LegacySheet.swift b/App/Views/LegacySheet.swift\n"
+                "deleted file mode 100644\n"
+                "--- a/App/Views/LegacySheet.swift\n"
+                "+++ /dev/null\n"
+                "@@ -1,1 +0,0 @@\n"
+                "-struct LegacySheet: View {}\n"
+            ),
+        ]
+        for diff in cases:
+            with self.subTest(diff=diff.splitlines()[0]):
+                findings = sdlc_guards.evaluate_diff(
+                    diff,
+                    rules=["surface-ripple"],
+                    pr_body="## Summary\nTweaked UI layout.",
+                )
+                self.assertEqual(len(findings), 1)
+                self.assertEqual(findings[0].rule, "surface-ripple")
+                self.assertIn("Surface Ripple", findings[0].message)
+
+    def test_fails_when_none_exemption_lacks_reason_or_is_commented(self):
+        diff = make_diff("App/Views/SettingsView.swift", ["let toggle = true"])
+        bad_bodies = [
+            "Surface Ripple: none",
+            "Surface Ripple: none - ",
+            "Surface Ripple: none - TODO",
+            "Surface Ripple: none - ok",
+            "Surface Ripple: none - xxxxx",
+            "Surface Ripple: none - xxxxx yyyyy",
+            "Surface Ripple: none (seems fine lol)",
+            "Surface Ripple: none - looks fine",
+            "Surface Ripple: none - refactoring",
+            "Surface Ripple: none - test test test",
+            "Surface Ripple: none - TODO fix later",
+            "<!-- Surface Ripple: none - template hint inside HTML comment -->",
+        ]
+        for body in bad_bodies:
+            with self.subTest(body=body):
+                findings = sdlc_guards.evaluate_diff(diff, rules=["surface-ripple"], pr_body=body)
+                self.assertEqual(len(findings), 1)
+                self.assertEqual(findings[0].rule, "surface-ripple")
+
+    def test_rejects_fenced_code_blocks_and_stray_none_overriding_table(self):
+        diff = make_diff("App/Views/SettingsView.swift", ["struct SettingsView: View {}"])
+        fenced_backtick_none = (
+            "## Summary\nExample exemption:\n"
+            "```markdown\n"
+            "Surface Ripple: none - pure internal refactor extracting subview\n"
+            "```\n"
+        )
+        fenced_tilde_table = (
+            "## Summary\nTemplate example:\n"
+            "~~~markdown\n"
+            + self.VALID_BULLET_BODY
+            + "~~~\n"
+        )
+        stray_none_outside_invalid_table = (
+            "## Summary\nSurface Ripple: none - pure internal refactor extracting subview\n\n"
+            "## Surface Ripple\n"
+            "| Surface | Status |\n"
+            "|---|---|\n"
+            "| Onboarding | |\n"
+        )
+        stray_none_inside_invalid_table = (
+            "## Surface Ripple\n"
+            "none - pure internal refactor extracting subview\n"
+            "| Onboarding | |\n"
+        )
+        for body in (
+            fenced_backtick_none,
+            fenced_tilde_table,
+            stray_none_outside_invalid_table,
+            stray_none_inside_invalid_table,
+        ):
+            with self.subTest(body=body.splitlines()[0]):
+                findings = sdlc_guards.evaluate_diff(diff, rules=["surface-ripple"], pr_body=body)
+                self.assertEqual(len(findings), 1)
+                self.assertEqual(findings[0].rule, "surface-ripple")
+
+    def test_rejects_bare_na_empty_na_parens_and_uncertain_updated_or_tracked(self):
+        diff = make_diff("src/components/Navbar.tsx", ["export function Navbar() { return <nav />; }"])
+        bad_statuses = """\
+## Surface Ripple
+- Onboarding: n/a
+- Paywall / Pricing: n/a()
+- Settings / Defaults: n/a (   )
+- Exports / Share / Print: n/a (TODO)
+- Widgets / Notifications / Intents: n/a (xxxxx)
+- Help / FAQ / Glossary / Empty states: updated?
+- App Store listing: updated (?)
+- Marketing website: tracked? #123
+"""
+        findings = sdlc_guards.evaluate_diff(diff, rules=["surface-ripple"], pr_body=bad_statuses)
+        self.assertEqual(len(findings), 1)
+        self.assertIn("n/a (<reason>)", findings[0].message)
+        for surface in (
+            "Onboarding",
+            "Paywall / Pricing",
+            "Settings / Defaults",
+            "Exports / Share / Print",
+            "Widgets / Notifications / Intents",
+            "Help / FAQ / Glossary / Empty states",
+            "App Store listing",
+            "Marketing website",
+        ):
+            self.assertIn(surface, findings[0].message)
+
+    def test_rejects_duplicate_surface_rows(self):
+        diff = make_diff("App/Views/HomeView.swift", ["struct HomeView: View {}"])
+        dup_overwriting_invalid = """\
+## Surface Ripple
+| Surface | Status |
+|---|---|
+| Onboarding | |
+| Onboarding | n/a (welcome flow unchanged) |
+| Paywall / Pricing | updated |
+| Settings / Defaults | n/a (no default changed) |
+| Exports / Share / Print | tracked #123 |
+| Widgets / Notifications / Intents | n/a (no widget impact) |
+| Help / FAQ / Glossary / Empty states | updated |
+| App Store listing | n/a (no store copy change) |
+| Marketing website | n/a (no landing page impact) |
+"""
+        dup_both_valid = """\
+## Surface Ripple
+- Onboarding: n/a (welcome flow unchanged)
+- Paywall / Pricing: updated
+- Paywall / Pricing: n/a (not a Pro feature)
+- Settings / Defaults: n/a (no default changed)
+- Exports / Share / Print: tracked #123
+- Widgets / Notifications / Intents: n/a (no widget impact)
+- Help / FAQ / Glossary / Empty states: updated
+- App Store listing: n/a (no store copy change)
+- Marketing website: n/a (no landing page impact)
+"""
+        f1 = sdlc_guards.evaluate_diff(diff, rules=["surface-ripple"], pr_body=dup_overwriting_invalid)
+        self.assertEqual(len(f1), 1)
+        self.assertIn("Onboarding", f1[0].message)
+        self.assertIn("duplicate", f1[0].message.lower())
+
+        f2 = sdlc_guards.evaluate_diff(diff, rules=["surface-ripple"], pr_body=dup_both_valid)
+        self.assertEqual(len(f2), 1)
+        self.assertIn("Paywall / Pricing", f2[0].message)
+        self.assertIn("duplicate", f2[0].message.lower())
+
+    def test_handles_h5_h6_headings_and_detects_i18n_mdx_and_template_tsx(self):
+        ui_cases = [
+            make_diff("src/i18n/en.json", ['"cta": "Upgrade"']),
+            make_diff("src/content/pricing.mdx", ["# Pro pricing"]),
+            make_diff("templates/EmailReceipt.tsx", ["export const EmailReceipt = () => <div />;"]),
+        ]
+        for diff in ui_cases:
+            with self.subTest(diff=diff.splitlines()[0]):
+                findings = sdlc_guards.evaluate_diff(diff, rules=["surface-ripple"], pr_body="")
+                self.assertEqual(len(findings), 1)
+                self.assertEqual(findings[0].rule, "surface-ripple")
+
+        # YAML under templates/ (for example templates/dependabot.yml) stays exempt.
+        self.assertEqual(
+            sdlc_guards.evaluate_diff(
+                make_diff("templates/dependabot.yml", ["version: 2"]),
+                rules=["surface-ripple"],
+                pr_body="",
+            ),
+            [],
+        )
+
+        # h5/h6 Surface Ripple headings work, and h5/h6 headings terminate the section cleanly.
+        diff = make_diff("App/Views/HomeView.swift", ["struct HomeView: View {}"])
+        h5_body = self.VALID_BULLET_BODY.replace("## Surface Ripple", "##### Surface Ripple")
+        self.assertEqual(sdlc_guards.evaluate_diff(diff, rules=["surface-ripple"], pr_body=h5_body), [])
+
+        truncated_by_h5 = """\
+## Surface Ripple
+- Onboarding: n/a (no welcome change)
+- Paywall / Pricing: updated
+- Settings / Defaults: n/a (no default change)
+- Exports / Share / Print: tracked #123
+- Widgets / Notifications / Intents: n/a (no widget impact)
+- Help / FAQ / Glossary / Empty states: updated
+##### Other notes
+- App Store listing: n/a (outside section)
+- Marketing website: n/a (outside section)
+"""
+        findings = sdlc_guards.evaluate_diff(diff, rules=["surface-ripple"], pr_body=truncated_by_h5)
+        self.assertEqual(len(findings), 1)
+        self.assertIn("App Store listing", findings[0].message)
+        self.assertIn("Marketing website", findings[0].message)
+
+    def test_fails_when_surface_is_missing_blank_placeholder_or_tracked_without_issue(self):
+        diff = make_diff("src/components/Navbar.tsx", ["export function Navbar() { return <nav />; }"])
+
+        missing_two = """\
+## Surface Ripple
+- Onboarding: n/a (welcome unchanged)
+- Paywall / Pricing: updated
+- Settings / Defaults: n/a (defaults unchanged)
+- Exports / Share / Print: n/a (exports unchanged)
+- Widgets / Notifications / Intents: n/a (widgets unchanged)
+- Help / FAQ / Glossary / Empty states: updated
+"""
+        findings_missing = sdlc_guards.evaluate_diff(diff, rules=["surface-ripple"], pr_body=missing_two)
+        self.assertEqual(len(findings_missing), 1)
+        self.assertIn("App Store listing", findings_missing[0].message)
+        self.assertIn("Marketing website", findings_missing[0].message)
+
+        blank_surface = """\
+## Surface Ripple
+| Surface | Status |
+|---|---|
+| Onboarding | |
+| Paywall / Pricing | updated |
+| Settings / Defaults | n/a (defaults unchanged) |
+| Exports / Share / Print | tracked #123 |
+| Widgets / Notifications / Intents | n/a (widgets unchanged) |
+| Help / FAQ / Glossary / Empty states | updated |
+| App Store listing | n/a (listing unchanged) |
+| Marketing website | n/a (site unchanged) |
+"""
+        findings_blank = sdlc_guards.evaluate_diff(diff, rules=["surface-ripple"], pr_body=blank_surface)
+        self.assertEqual(len(findings_blank), 1)
+        self.assertIn("Onboarding", findings_blank[0].message)
+
+        placeholder_and_bad_tracked = """\
+## Surface Ripple
+- Onboarding: updated / n/a / tracked #issue
+- Paywall / Pricing: TODO
+- Settings / Defaults: -
+- Exports / Share / Print: tracked #issue
+- Widgets / Notifications / Intents: tracked
+- Help / FAQ / Glossary / Empty states: tracked #0
+- [x] App Store listing
+- Marketing website: looks fine
+"""
+        findings_bad = sdlc_guards.evaluate_diff(
+            diff, rules=["surface-ripple"], pr_body=placeholder_and_bad_tracked
+        )
+        self.assertEqual(len(findings_bad), 1)
+        for surface in (
+            "Onboarding",
+            "Paywall / Pricing",
+            "Settings / Defaults",
+            "Exports / Share / Print",
+            "Widgets / Notifications / Intents",
+            "Help / FAQ / Glossary / Empty states",
+            "App Store listing",
+            "Marketing website",
+        ):
+            self.assertIn(surface, findings_bad[0].message)
+
+        collapsed_row = """\
+## Surface Ripple
+- Onboarding, Paywall / Pricing, Settings / Defaults, Exports / Share / Print, Widgets / Notifications / Intents, Help / FAQ / Glossary / Empty states, App Store listing, Marketing website: n/a
+"""
+        findings_collapsed = sdlc_guards.evaluate_diff(diff, rules=["surface-ripple"], pr_body=collapsed_row)
+        self.assertEqual(len(findings_collapsed), 1)
+
+    def test_exempts_docs_only_test_only_ci_infra_and_pure_core_only_diffs(self):
+        exempt_diffs = [
+            # Docs-only
+            make_diff("README.md", ["Updated docs."])
+            + make_diff("docs/sdlc-guards.md", ["Added rule table."])
+            + make_diff("openspec/changes/x/proposal.md", ["## Oracle\nRun pytest."]),
+            # Test-only (including UI view tests, TSX tests, snapshots, stories)
+            make_diff("App/Views/HomeViewTests.swift", ["func testRender() {}"])
+            + make_diff("src/components/PricingCard.test.tsx", ["test('renders', () => {});"])
+            + make_diff("e2e/paywall.spec.tsx", ["test('paywall', async () => {});"])
+            + make_diff("src/components/__snapshots__/Card.tsx.snap", ["exports[`a`] = `b`;"])
+            + make_diff("src/components/Card.stories.tsx", ["export default {};"]),
+            # Pure CI / infra / tooling
+            make_diff(".github/workflows/sdlc-guards.yml", ["      mode: enforce"])
+            + make_diff("tools/ci/sdlc_guards.py", ["X = 1"])
+            + make_diff("scripts/deploy.sh", ["echo ok"])
+            + make_diff("package.json", ['  "private": true']),
+            # Pure-core engine and backend API routes only
+            make_diff("RoastEngine/Sources/RoastStyle.swift", ["public enum RoastStyle { case light }"])
+            + make_diff("src/lib/billing.ts", ["export const tax = 0.2;"])
+            + make_diff("app/routes/contact.ts", ["export const post = () => null;"]),
+        ]
+        for diff in exempt_diffs:
+            with self.subTest(first=diff.splitlines()[0]):
+                findings = sdlc_guards.evaluate_diff(diff, rules=["surface-ripple"], pr_body="")
+                self.assertEqual(findings, [])
+
+    def test_exempts_promotion_prs_and_non_pr_events(self):
+        diff = make_diff("App/Views/HomeView.swift", ["struct HomeView: View {}"])
+        # qa -> main and release/* -> main promotion PRs are exempt
+        self.assertEqual(
+            sdlc_guards.evaluate_diff(
+                diff, rules=["surface-ripple"], pr_body="", base_ref="main", head_ref="qa"
+            ),
+            [],
+        )
+        self.assertEqual(
+            sdlc_guards.evaluate_diff(
+                diff, rules=["surface-ripple"], pr_body="", base_ref="main", head_ref="release/2.1"
+            ),
+            [],
+        )
+        # Normal feature PR targeting main or qa is NOT exempt
+        self.assertEqual(
+            len(
+                sdlc_guards.evaluate_diff(
+                    diff, rules=["surface-ripple"], pr_body="", base_ref="qa", head_ref="feat/paywall"
+                )
+            ),
+            1,
+        )
+        self.assertEqual(
+            len(
+                sdlc_guards.evaluate_diff(
+                    diff, rules=["surface-ripple"], pr_body="", base_ref="main", head_ref="feat/paywall"
+                )
+            ),
+            1,
+        )
+        # merge_group and push events have no PR body and are exempt
+        self.assertEqual(
+            sdlc_guards.evaluate_diff(diff, rules=["surface-ripple"], pr_body="", event_name="merge_group"),
+            [],
+        )
+        self.assertEqual(
+            sdlc_guards.evaluate_diff(diff, rules=["surface-ripple"], pr_body="", event_name="push"),
+            [],
+        )
+
+    def test_custom_ui_paths_override_and_cli_event_payload(self):
+        diff = make_diff("content/landing.md", ["# New headline"])
+        # Default rules treat markdown as docs-only
+        self.assertEqual(sdlc_guards.evaluate_diff(diff, rules=["surface-ripple"], pr_body=""), [])
+        # Custom ui_paths explicitly opts content/*.md in
+        self.assertEqual(
+            len(
+                sdlc_guards.evaluate_diff(
+                    diff, rules=["surface-ripple"], ui_paths=["content/**/*.md"], pr_body=""
+                )
+            ),
+            1,
+        )
+
+        # CLI reads event payload for PR body (including null), base.ref, head.ref, and --event-name
+        ui_diff = make_diff("App/Views/HomeView.swift", ["struct HomeView: View {}"])
+        with tempfile.TemporaryDirectory() as tmp:
+            diff_file = pathlib.Path(tmp) / "ui.diff"
+            diff_file.write_text(ui_diff, encoding="utf-8")
+
+            pr_missing = pathlib.Path(tmp) / "pr_missing.json"
+            pr_missing.write_text(
+                json.dumps({"pull_request": {"body": None, "base": {"ref": "qa"}, "head": {"ref": "feat/ui"}}}),
+                encoding="utf-8",
+            )
+            proc_fail = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT_PATH),
+                    "--diff-file",
+                    str(diff_file),
+                    "--event-name",
+                    "pull_request",
+                    "--event-path",
+                    str(pr_missing),
+                    "--mode",
+                    "enforce",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc_fail.returncode, 1)
+            self.assertIn("[surface-ripple]", proc_fail.stdout)
+
+            pr_promo = pathlib.Path(tmp) / "pr_promo.json"
+            pr_promo.write_text(
+                json.dumps({"pull_request": {"body": "", "base": {"ref": "main"}, "head": {"ref": "qa"}}}),
+                encoding="utf-8",
+            )
+            proc_promo = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT_PATH),
+                    "--diff-file",
+                    str(diff_file),
+                    "--event-name",
+                    "pull_request",
+                    "--event-path",
+                    str(pr_promo),
+                    "--mode",
+                    "enforce",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc_promo.returncode, 0, proc_promo.stdout + proc_promo.stderr)
+
+            proc_mq = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT_PATH),
+                    "--diff-file",
+                    str(diff_file),
+                    "--event-name",
+                    "merge_group",
+                    "--mode",
+                    "enforce",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc_mq.returncode, 0, proc_mq.stdout + proc_mq.stderr)
+
+
 class DiffScopingAndCliTests(unittest.TestCase):
     def test_untouched_legacy_lines_never_fail(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -603,7 +1113,7 @@ class DiffScopingAndCliTests(unittest.TestCase):
         ]
         big_diff = "".join(chunks)
         start = time.monotonic()
-        findings = sdlc_guards.evaluate_diff(big_diff)
+        findings = sdlc_guards.evaluate_diff(big_diff, pr_body=SurfaceRippleGuardTests.VALID_TABLE_BODY)
         elapsed = time.monotonic() - start
         self.assertEqual(findings, [])
         self.assertLess(elapsed, 2.0, f"Guard suite took {elapsed:.3f}s on 2000 added lines")
@@ -612,12 +1122,18 @@ class DiffScopingAndCliTests(unittest.TestCase):
 class WorkflowAndDocsHygieneTests(unittest.TestCase):
     def test_workflow_shape_pins_and_light_runner(self):
         text = WORKFLOW_PATH.read_text(encoding="utf-8")
+        doc_text = DOC_PATH.read_text(encoding="utf-8")
         self.assertIn("workflow_call:", text)
         self.assertIn("vars.LIGHT_RUNNER", text)
         self.assertIn("github.event.merge_group.head_sha", text)
         self.assertIn("Unsupported event", text)
         self.assertNotIn("result=pass", text)
-        self.assertIn("vars.LIGHT_RUNNER", DOC_PATH.read_text())
+        self.assertIn("surface-ripple", text)
+        self.assertIn("--event-name", text)
+        self.assertIn("--ui-paths", text)
+        self.assertIn("vars.LIGHT_RUNNER", doc_text)
+        self.assertIn("surface-ripple", doc_text)
+        self.assertIn("n/a (<reason>)", doc_text)
         self.assertRegex(text, r"actions/checkout@[0-9a-f]{40}")
         self.assertIn("persist-credentials: false", text)
         # Required check job must have no job-level `if:`.

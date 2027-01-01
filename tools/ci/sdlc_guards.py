@@ -15,6 +15,8 @@ Rules:
   4. unicode-truncation  Flag TS/JS UTF-16 .slice(0, N)/.substring(0, N) on display strings
   5. pure-core-tests     Require paired test/invariant files when editing pure-core directories
   6. provider-agnostic   Flag hardcoded AI vendor/model names in workflows, scripts, or openspec
+  7. surface-ripple      Require a Surface Ripple checklist (all 8 downstream surfaces) or explicit
+                         'Surface Ripple: none - <reason>' on user-facing app/web UI PRs
 
 Exit codes: 0 pass (or warn-only), 1 enforced violation(s) found, 2 CLI/git error.
 """
@@ -39,6 +41,7 @@ ALL_RULES: tuple[str, ...] = (
     "unicode-truncation",
     "pure-core-tests",
     "provider-agnostic",
+    "surface-ripple",
 )
 
 DEFAULT_PURE_CORE_DIRS: tuple[str, ...] = (
@@ -47,6 +50,77 @@ DEFAULT_PURE_CORE_DIRS: tuple[str, ...] = (
     "KoinoriMorph/Sources/",
     "src/lib/",
     "app/lib/",
+)
+
+DEFAULT_UI_PATHS: tuple[str, ...] = (
+    # iOS SwiftUI / UIKit / Widgets / Intents / Localisation / Assets
+    "**/Views/**",
+    "**/View/**",
+    "**/Screens/**",
+    "**/Components/**",
+    "**/UI/**",
+    "**/Features/**",
+    "**/Onboarding/**",
+    "**/Paywall/**",
+    "**/Settings/**",
+    "**/Widgets/**",
+    "**/Widget/**",
+    "**/Intents/**",
+    "**/AppIntents/**",
+    "**/LiveActivity/**",
+    "**/LiveActivities/**",
+    "**/Notifications/**",
+    "**/Export/**",
+    "**/Exports/**",
+    "**/Share/**",
+    "**/Help/**",
+    "**/Assets.xcassets/**",
+    "**/*View.swift",
+    "**/*Views.swift",
+    "**/*Screen.swift",
+    "**/*Sheet.swift",
+    "**/*Modal.swift",
+    "**/*Card.swift",
+    "**/*Banner.swift",
+    "**/*Row.swift",
+    "**/*Button.swift",
+    "**/*Style.swift",
+    "**/*Theme.swift",
+    "**/*ViewModel.swift",
+    "**/*Widget.swift",
+    "**/*Intent.swift",
+    "**/*Paywall*.swift",
+    "**/*Onboarding*.swift",
+    "**/*Settings*.swift",
+    "**/*.xcstrings",
+    "**/*.strings",
+    "**/*.stringsdict",
+    "**/*.storyboard",
+    "**/*.xib",
+    # Web Next.js / React / Astro / Svelte / Vue / CSS / HTML
+    "**/*.tsx",
+    "**/*.jsx",
+    "**/*.astro",
+    "**/*.vue",
+    "**/*.svelte",
+    "**/*.css",
+    "**/*.scss",
+    "**/*.sass",
+    "**/*.less",
+    "app/**/*.html",
+    "src/**/*.html",
+    "pages/**/*.html",
+    "public/**/*.html",
+    "web/**/*.html",
+    "app/components/**",
+    "src/components/**",
+    "components/**",
+    "src/pages/**",
+    "pages/**",
+    "src/views/**",
+    "views/**",
+    "styles/**",
+    "src/styles/**",
 )
 
 DEFAULT_PROVIDER_DIRS: tuple[str, ...] = (
@@ -159,7 +233,88 @@ TEST_FILE_RE = re.compile(
     r"|\.(test|spec|invariant)\.[cm]?[jt]sx?$"
     r"|(^|/)test_[^/]*\.py$|_test\.(py|go|rs)$"
 )
+UI_TEST_EXTRA_RE = re.compile(
+    r"(^|/)(?:__snapshots__|__mocks__|fixtures)/"
+    r"|\.stories\.[cm]?[jt]sx?$"
+    r"|\.snap$",
+    re.I,
+)
 DOC_EXT_RE = re.compile(r"\.(?:md|txt|rst)$", re.I)
+DOC_DIR_PREFIXES: tuple[str, ...] = (
+    "docs/",
+    "openspec/",
+    "profile/",
+)
+CI_INFRA_DIR_PREFIXES: tuple[str, ...] = (
+    "tools/",
+    "scripts/",
+    "ops/",
+    "infra/",
+    "ci/",
+    "fastlane/",
+    "actions/",
+    "templates/",
+)
+CI_INFRA_EXT_RE = re.compile(r"\.(?:ya?ml|toml|sh|py|rb)$", re.I)
+CI_INFRA_BASENAMES = frozenset(
+    {
+        "package.json",
+        "package-lock.json",
+        "pnpm-lock.yaml",
+        "yarn.lock",
+        "package.swift",
+        "package.resolved",
+        "project.yml",
+        "gemfile",
+        "gemfile.lock",
+        "makefile",
+        "dockerfile",
+        "license",
+        "license.md",
+    }
+)
+
+SURFACE_RIPPLE_SURFACES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("Onboarding", re.compile(r"\b(?:onboarding|welcome)\b", re.I)),
+    (
+        "Paywall / Pricing",
+        re.compile(r"\b(?:paywall|pricing|pro\s+(?:feature|copy|tier|entitlement)s?)\b", re.I),
+    ),
+    ("Settings / Defaults", re.compile(r"\b(?:settings?|defaults?|preferences?)\b", re.I)),
+    ("Exports / Share / Print", re.compile(r"\b(?:exports?|shar(?:e|ing)|print(?:ing)?|keepsakes?)\b", re.I)),
+    (
+        "Widgets / Notifications / Intents",
+        re.compile(r"\b(?:widgets?|notifications?|intents?|live\s+activit(?:y|ies))\b", re.I),
+    ),
+    ("Help / FAQ / Glossary / Empty states", re.compile(r"\b(?:help|faqs?|glossary|empty\s+states?)\b", re.I)),
+    ("App Store listing", re.compile(r"\b(?:app\s+store|what'?s\s+new)\b", re.I)),
+    ("Marketing website", re.compile(r"\b(?:marketing|website|landing\s+page)\b", re.I)),
+)
+SURFACE_RIPPLE_HEADING_RE = re.compile(
+    r"^(?:#{1,4}\s+Surface\s+Ripple(?:\s+(?:Checklist|Table|Audit|Matrix))?\s*:?"
+    r"|\*{2}Surface\s+Ripple(?:\s+(?:Checklist|Table|Audit|Matrix))?\s*:?\*{2}\s*:?)\s*$",
+    re.I | re.M,
+)
+SURFACE_RIPPLE_NONE_INLINE_RE = re.compile(
+    r"^\s*(?:[-*+]\s+)?\*{0,2}Surface\s+Ripple\*{0,2}\s*:\s*\*{0,2}none\*{0,2}"
+    r"(?:\s*(?::|-+|\u2014|\u2013|\()\s*(.*))?$",
+    re.I | re.M,
+)
+SURFACE_RIPPLE_NONE_BODY_RE = re.compile(
+    r"^\s*(?:[-*+]\s+)?\*{0,2}none\*{0,2}(?:\s*(?::|-+|\u2014|\u2013|\()\s*(.*))?$",
+    re.I,
+)
+SURFACE_RIPPLE_PLACEHOLDER_RE = re.compile(
+    r"\b(?:updated|n/a|not\s+applicable|tracked)\s*[/|]\s*(?:updated|n/a|not\s+applicable|tracked)\b",
+    re.I,
+)
+SURFACE_RIPPLE_ISSUE_RE = re.compile(
+    r"(?:^|[\s(\[:/])(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#[1-9]\d*\b"
+    r"|https?://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/issues/[1-9]\d*\b"
+)
+SURFACE_RIPPLE_PLACEHOLDER_REASONS = frozenset(
+    {"todo", "tbd", "none", "n/a", "reason", "placeholder", "wip", "pending", "later", "skip"}
+)
 
 PROVIDER_ALLOW_BASENAMES = frozenset({"readme.md", "contributing.md", "changelog.md"})
 PROVIDER_ALLOW_PATH_RE = re.compile(
@@ -231,7 +386,11 @@ class GuardConfig:
     pure_core_dirs: tuple[str, ...] = DEFAULT_PURE_CORE_DIRS
     provider_dirs: tuple[str, ...] = DEFAULT_PROVIDER_DIRS
     provider_allowlist: tuple[str, ...] = ()
+    ui_paths: tuple[str, ...] = ()
     pr_body: str = ""
+    event_name: str = "pull_request"
+    base_ref: str = ""
+    head_ref: str = ""
     repo_root: pathlib.Path | None = None
     head: str | None = None
     lines: dict[str, list[str]] = field(default_factory=dict)
@@ -930,6 +1089,254 @@ def _check_provider_agnostic(diffs: Sequence[FileDiff], config: GuardConfig) -> 
     return findings
 
 
+def _path_matches_glob(path: str, pattern: str) -> bool:
+    norm = path[2:] if path.startswith("./") else path
+    p = pattern.strip()
+    if not p:
+        return False
+    if fnmatch.fnmatch(norm, p):
+        return True
+    if p.startswith("**/") and fnmatch.fnmatch(norm, p[3:]):
+        return True
+    if "/**/" in p:
+        head, tail = p.split("/**/", 1)
+        if fnmatch.fnmatch(norm, f"{head}/{tail}"):
+            return True
+    return False
+
+
+def _is_ui_test_or_fixture(path: str) -> bool:
+    return _is_test_file(path) or bool(UI_TEST_EXTRA_RE.search(path))
+
+
+def _is_doc_or_infra_file(path: str) -> bool:
+    if path.startswith(".") or DOC_EXT_RE.search(path):
+        return True
+    if any(path.startswith(prefix) for prefix in DOC_DIR_PREFIXES):
+        return True
+    if any(path.startswith(prefix) for prefix in CI_INFRA_DIR_PREFIXES):
+        return True
+    if CI_INFRA_EXT_RE.search(path):
+        return True
+    if ".xcodeproj/" in path or ".xcworkspace/" in path:
+        return True
+    if os.path.basename(path).lower() in CI_INFRA_BASENAMES:
+        return True
+    return False
+
+
+def _is_user_facing_ui_file(path: str, config: GuardConfig) -> bool:
+    if _is_ui_test_or_fixture(path):
+        return False
+    if config.ui_paths:
+        return any(_path_matches_glob(path, pattern) for pattern in config.ui_paths)
+    if _is_doc_or_infra_file(path):
+        return False
+    if _is_pure_core_prod_file(path, config.pure_core_dirs):
+        return False
+    return any(_path_matches_glob(path, pattern) for pattern in DEFAULT_UI_PATHS)
+
+
+def _is_promotion_pr(base_ref: str, head_ref: str) -> bool:
+    base = (base_ref or "").strip()
+    head = (head_ref or "").strip()
+    if base in ("main", "master") and (head == "qa" or head.startswith("release/")):
+        return True
+    return False
+
+
+def _is_valid_none_reason(raw_reason: str) -> bool:
+    cleaned = raw_reason.strip()
+    cleaned = cleaned.strip("()[]`\"' ")
+    cleaned = re.sub(r"^[\s:\-\u2013\u2014]+", "", cleaned).strip()
+    if len(cleaned) < 5:
+        return False
+    lowered = cleaned.lower()
+    if lowered in SURFACE_RIPPLE_PLACEHOLDER_REASONS:
+        return False
+    if re.fullmatch(r"<[^>]+>|\.+|\?+|-+", cleaned):
+        return False
+    return True
+
+
+def _strip_md_formatting(text: str) -> str:
+    return text.replace("**", "").replace("__", "").strip().strip("`* ").strip()
+
+
+def _is_valid_surface_status(primary_status: str, extra_notes: str = "") -> bool:
+    primary = _strip_md_formatting(primary_status)
+    if not primary:
+        return False
+    if SURFACE_RIPPLE_PLACEHOLDER_RE.search(primary):
+        return False
+    if re.match(r"^updated(?:\b|$)", primary, re.I):
+        return True
+    if re.match(r"^(?:n/a|not\s+applicable)(?:\b|$)", primary, re.I):
+        return True
+    if re.match(r"^tracked(?:\b|$)", primary, re.I):
+        combined = f"{primary} {extra_notes}".strip()
+        return bool(SURFACE_RIPPLE_ISSUE_RE.search(combined))
+    return False
+
+
+def _parse_surface_row(line: str) -> tuple[str, str, str] | None:
+    """Return (label, primary_status, extra_notes) for a table row or list line, else None."""
+    stripped = line.strip()
+    if not stripped:
+        return None
+    # Markdown table separator (for example |---|---|)
+    if re.fullmatch(r"\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?", stripped):
+        return None
+
+    if "|" in stripped and (stripped.startswith("|") or stripped.count("|") >= 2):
+        raw_cells = stripped.split("|")
+        if raw_cells and raw_cells[0].strip() == "":
+            raw_cells = raw_cells[1:]
+        if raw_cells and raw_cells[-1].strip() == "":
+            raw_cells = raw_cells[:-1]
+        cells = [c.strip() for c in raw_cells]
+        if len(cells) < 2:
+            return None
+        # Support leading index column like `| 1 | Onboarding | n/a |`
+        if re.fullmatch(r"\d+\.?", _strip_md_formatting(cells[0])) and len(cells) >= 3:
+            cells = cells[1:]
+        label = _strip_md_formatting(cells[0])
+        primary = cells[1]
+        notes = " ".join(cells[2:])
+        return label, primary, notes
+
+    item = re.sub(r"^\s*(?:[-*+]|\d+[.)])\s+", "", stripped)
+    item = re.sub(r"^\[[ xX]\]\s+", "", item)
+    item = item.replace("**", "")
+    m = re.match(r"^([^:\n]+?)\s*:\s*(.*)$", item)
+    if m:
+        return _strip_md_formatting(m.group(1)), m.group(2).strip(), ""
+    m = re.match(r"^(.+?)\s+(?:-{1,2}|\u2014|\u2013)\s+(.*)$", item)
+    if m:
+        return _strip_md_formatting(m.group(1)), m.group(2).strip(), ""
+    return _strip_md_formatting(item), "", ""
+
+
+def _extract_surface_ripple_section(cleaned_body: str) -> str | None:
+    m = SURFACE_RIPPLE_HEADING_RE.search(cleaned_body)
+    if not m:
+        return None
+    rest = cleaned_body[m.end() :]
+    next_heading = re.search(r"^#{1,4}\s+", rest, re.M)
+    return (rest[: next_heading.start()] if next_heading else rest).strip()
+
+
+def _check_surface_ripple(diffs: Sequence[FileDiff], config: GuardConfig) -> list[Finding]:
+    if config.event_name and config.event_name not in ("pull_request", "pull_request_target"):
+        return []
+    if _is_promotion_pr(config.base_ref, config.head_ref):
+        return []
+
+    ui_files = [fd for fd in diffs if _is_user_facing_ui_file(fd.path, config)]
+    if not ui_files:
+        return []
+
+    first = ui_files[0]
+    line_no = first.added_lines[0][0] if first.added_lines else 1
+    listed = ", ".join(f.path for f in ui_files[:5])
+    if len(ui_files) > 5:
+        listed += f" (+{len(ui_files) - 5} more)"
+
+    cleaned = HTML_COMMENT_RE.sub("", (config.pr_body or "").replace("\r\n", "\n"))
+
+    # Check inline `Surface Ripple: none - <reason>` first.
+    inline_none = SURFACE_RIPPLE_NONE_INLINE_RE.search(cleaned)
+    if inline_none:
+        if _is_valid_none_reason(inline_none.group(1) or ""):
+            return []
+        return [
+            Finding(
+                rule="surface-ripple",
+                path=first.path,
+                line=line_no,
+                message=(
+                    f"User-facing UI code changed ({listed}) and 'Surface Ripple: none' has no valid "
+                    "reason. Explain why no user-facing behaviour changed (at least 5 characters, for "
+                    "example 'Surface Ripple: none - internal refactor of layout helper'), or add a full "
+                    "'## Surface Ripple' checklist covering all 8 surfaces."
+                ),
+            )
+        ]
+
+    section = _extract_surface_ripple_section(cleaned)
+    if section is None:
+        all_names = ", ".join(name for name, _ in SURFACE_RIPPLE_SURFACES)
+        return [
+            Finding(
+                rule="surface-ripple",
+                path=first.path,
+                line=line_no,
+                message=(
+                    f"User-facing UI code changed ({listed}) without a '## Surface Ripple' section in the "
+                    f"PR body. Add a '## Surface Ripple' checklist covering all 8 downstream surfaces "
+                    f"({all_names}), each marked 'updated', 'n/a', or 'tracked #<issue>', or declare "
+                    "'Surface Ripple: none - <reason>' for internal refactors."
+                ),
+            )
+        ]
+
+    non_empty_lines = [ln for ln in section.splitlines() if ln.strip()]
+    if non_empty_lines:
+        body_none = SURFACE_RIPPLE_NONE_BODY_RE.match(non_empty_lines[0])
+        if body_none:
+            if _is_valid_none_reason(body_none.group(1) or ""):
+                return []
+            return [
+                Finding(
+                    rule="surface-ripple",
+                    path=first.path,
+                    line=line_no,
+                    message=(
+                        f"User-facing UI code changed ({listed}) and 'Surface Ripple: none' has no valid "
+                        "reason. Explain why no user-facing behaviour changed (at least 5 characters), "
+                        "or fill out all 8 downstream surfaces."
+                    ),
+                )
+            ]
+
+    surface_valid: dict[str, bool] = {}
+    for line in non_empty_lines:
+        parsed = _parse_surface_row(line)
+        if parsed is None:
+            continue
+        label, primary_status, extra_notes = parsed
+        matched = [name for name, pat in SURFACE_RIPPLE_SURFACES if pat.search(label)]
+        if len(matched) == 1:
+            name = matched[0]
+            surface_valid[name] = _is_valid_surface_status(primary_status, extra_notes)
+        elif len(matched) > 1:
+            for name in matched:
+                surface_valid.setdefault(name, False)
+
+    missing = [name for name, _ in SURFACE_RIPPLE_SURFACES if name not in surface_valid]
+    invalid = [name for name, _ in SURFACE_RIPPLE_SURFACES if surface_valid.get(name) is False]
+    if not missing and not invalid:
+        return []
+
+    parts: list[str] = []
+    if missing:
+        parts.append(f"missing: {', '.join(missing)}")
+    if invalid:
+        parts.append(f"unfilled or invalid status: {', '.join(invalid)}")
+    return [
+        Finding(
+            rule="surface-ripple",
+            path=first.path,
+            line=line_no,
+            message=(
+                f"User-facing UI code changed ({listed}) with an incomplete '## Surface Ripple' section "
+                f"({'; '.join(parts)}). Mark every one of the 8 downstream surfaces as 'updated', 'n/a', "
+                "or 'tracked #<issue>'."
+            ),
+        )
+    ]
+
+
 RULE_HANDLERS = {
     "openspec-oracle": _check_openspec_oracle,
     "display-string-key": _check_display_string_key,
@@ -937,6 +1344,7 @@ RULE_HANDLERS = {
     "unicode-truncation": _check_unicode_truncation,
     "pure-core-tests": _check_pure_core_tests,
     "provider-agnostic": _check_provider_agnostic,
+    "surface-ripple": _check_surface_ripple,
 }
 
 
@@ -947,7 +1355,11 @@ def evaluate_diff(
     pure_core_dirs: Sequence[str] | None = None,
     provider_dirs: Sequence[str] | None = None,
     provider_allowlist: Sequence[str] | None = None,
+    ui_paths: Sequence[str] | None = None,
     pr_body: str = "",
+    event_name: str = "pull_request",
+    base_ref: str = "",
+    head_ref: str = "",
     head: str | None = None,
     repo_root: pathlib.Path | None = None,
     file_contents: Mapping[str, str] | None = None,
@@ -959,7 +1371,11 @@ def evaluate_diff(
         pure_core_dirs=tuple(pure_core_dirs) if pure_core_dirs is not None else DEFAULT_PURE_CORE_DIRS,
         provider_dirs=tuple(provider_dirs) if provider_dirs is not None else DEFAULT_PROVIDER_DIRS,
         provider_allowlist=tuple(provider_allowlist or ()),
+        ui_paths=tuple(ui_paths or ()),
         pr_body=pr_body,
+        event_name=event_name,
+        base_ref=base_ref,
+        head_ref=head_ref,
         head=head,
         repo_root=repo_root,
         file_contents=file_contents or {},
@@ -1048,10 +1464,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--disable-rules", default="", help="Comma-separated rule IDs to skip.")
     parser.add_argument("--pure-core-dirs", default="", help="Newline- or comma-separated pure-core directories.")
     parser.add_argument("--provider-allowlist", default="", help="Newline-separated globs allowed for provider-agnostic.")
+    parser.add_argument("--ui-paths", default="", help="Newline-separated globs overriding default UI path detection.")
     parser.add_argument("--exclude", default="", help="Newline-separated git pathspec globs to exclude.")
-    parser.add_argument("--pr-body", default="", help="Pull request body text (for invariant-exempt).")
+    parser.add_argument("--pr-body", default=None, help="Pull request body text (for invariant-exempt and surface-ripple).")
     parser.add_argument("--pr-body-file", help="File containing pull request body text.")
-    parser.add_argument("--event-path", help="GitHub event JSON path (reads pull_request.body when present).")
+    parser.add_argument("--event-name", default="", help="GitHub event name (pull_request, push, merge_group).")
+    parser.add_argument("--base-ref", default="", help="Pull request base branch name (for promotion PR exemption).")
+    parser.add_argument("--head-ref", default="", help="Pull request head branch name (for promotion PR exemption).")
+    parser.add_argument("--event-path", help="GitHub event JSON path (reads pull_request metadata when present).")
     parser.add_argument("--summary-file", help="Append Markdown summary table to this path.")
     parser.add_argument("--github-output", help="Append result, findings-count, duration-ms outputs to this path.")
     parser.add_argument("--json", action="store_true", dest="json_output", help="Print findings as JSON.")
@@ -1067,19 +1487,39 @@ def main(argv: Sequence[str] | None = None) -> int:
     active_rules = tuple(r for r in ALL_RULES if r not in disable_rules)
     repo_root = pathlib.Path(args.repo_root).resolve()
 
-    pr_body = args.pr_body
-    if not pr_body and args.pr_body_file:
+    pr_body_opt: str | None = args.pr_body
+    if pr_body_opt is None and args.pr_body_file:
         try:
-            pr_body = pathlib.Path(args.pr_body_file).read_text(encoding="utf-8")
+            pr_body_opt = pathlib.Path(args.pr_body_file).read_text(encoding="utf-8")
         except OSError as exc:
             print(f"::error::Could not read --pr-body-file: {exc}", file=sys.stderr)
             return 2
-    if not pr_body and args.event_path and os.path.isfile(args.event_path):
+
+    base_ref = args.base_ref
+    head_ref = args.head_ref
+    event_has_pr = False
+    if args.event_path and os.path.isfile(args.event_path):
         try:
             event = json.loads(pathlib.Path(args.event_path).read_text(encoding="utf-8"))
-            pr_body = (event.get("pull_request") or {}).get("body") or ""
+            pr_obj = event.get("pull_request")
+            if isinstance(pr_obj, dict):
+                event_has_pr = True
+                if pr_body_opt is None:
+                    pr_body_opt = pr_obj.get("body") or ""
+                if not base_ref:
+                    base_ref = (pr_obj.get("base") or {}).get("ref") or ""
+                if not head_ref:
+                    head_ref = (pr_obj.get("head") or {}).get("ref") or ""
         except (OSError, json.JSONDecodeError) as exc:
             print(f"::warning::Could not read event payload at {args.event_path}: {exc}")
+
+    if args.event_name:
+        event_name = args.event_name
+    elif event_has_pr or args.pr_body is not None or args.pr_body_file:
+        event_name = "pull_request"
+    else:
+        event_name = "local"
+    pr_body = pr_body_opt or ""
 
     if args.diff_file:
         try:
@@ -1101,13 +1541,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     pure_core_raw = [x for line in _parse_lines(args.pure_core_dirs) for x in _parse_csv(line)]
     pure_core_dirs = tuple(pure_core_raw) if pure_core_raw else DEFAULT_PURE_CORE_DIRS
     provider_allowlist = tuple(_parse_lines(args.provider_allowlist))
+    ui_paths = tuple(_parse_lines(args.ui_paths))
 
     findings = evaluate_diff(
         diff_text,
         rules=active_rules,
         pure_core_dirs=pure_core_dirs,
         provider_allowlist=provider_allowlist,
+        ui_paths=ui_paths,
         pr_body=pr_body,
+        event_name=event_name,
+        base_ref=base_ref,
+        head_ref=head_ref,
         head=args.head if not args.diff_file else None,
         repo_root=repo_root if not args.diff_file else None,
     )

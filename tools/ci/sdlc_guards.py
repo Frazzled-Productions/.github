@@ -97,16 +97,23 @@ DEFAULT_UI_PATHS: tuple[str, ...] = (
     "**/*.stringsdict",
     "**/*.storyboard",
     "**/*.xib",
-    # Web Next.js / React / Astro / Svelte / Vue / CSS / HTML
+    # Web Next.js / React / Astro / Svelte / Vue / MDX / i18n / CSS / HTML
     "**/*.tsx",
     "**/*.jsx",
     "**/*.astro",
     "**/*.vue",
     "**/*.svelte",
+    "**/*.mdx",
     "**/*.css",
     "**/*.scss",
     "**/*.sass",
     "**/*.less",
+    "**/i18n/*.json",
+    "**/i18n/**/*.json",
+    "**/locales/*.json",
+    "**/locales/**/*.json",
+    "**/messages/*.json",
+    "**/messages/**/*.json",
     "app/**/*.html",
     "src/**/*.html",
     "pages/**/*.html",
@@ -253,7 +260,6 @@ CI_INFRA_DIR_PREFIXES: tuple[str, ...] = (
     "ci/",
     "fastlane/",
     "actions/",
-    "templates/",
 )
 CI_INFRA_EXT_RE = re.compile(r"\.(?:ya?ml|toml|sh|py|rb)$", re.I)
 CI_INFRA_BASENAMES = frozenset(
@@ -291,7 +297,7 @@ SURFACE_RIPPLE_SURFACES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("Marketing website", re.compile(r"\b(?:marketing|website|landing\s+page)\b", re.I)),
 )
 SURFACE_RIPPLE_HEADING_RE = re.compile(
-    r"^(?:#{1,4}\s+Surface\s+Ripple(?:\s+(?:Checklist|Table|Audit|Matrix))?\s*:?"
+    r"^(?:#{1,6}\s+Surface\s+Ripple(?:\s+(?:Checklist|Table|Audit|Matrix))?\s*:?"
     r"|\*{2}Surface\s+Ripple(?:\s+(?:Checklist|Table|Audit|Matrix))?\s*:?\*{2}\s*:?)\s*$",
     re.I | re.M,
 )
@@ -313,7 +319,15 @@ SURFACE_RIPPLE_ISSUE_RE = re.compile(
     r"|https?://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/issues/[1-9]\d*\b"
 )
 SURFACE_RIPPLE_PLACEHOLDER_REASONS = frozenset(
-    {"todo", "tbd", "none", "n/a", "reason", "placeholder", "wip", "pending", "later", "skip"}
+    {"todo", "tbd", "none", "n/a", "why", "reason", "placeholder", "wip", "pending", "later", "skip"}
+)
+SURFACE_RIPPLE_JUNK_WORD_RE = re.compile(
+    r"\b(?:todo|tbd|wip|placeholder|lol|lmao|rofl|idk|meh|whatever|asdf|qwerty|foobar|dummy)\b",
+    re.I,
+)
+SURFACE_RIPPLE_DISMISSAL_RE = re.compile(
+    r"^(?:(?:seems|looks)\s+(?:fine|good|ok(?:ay)?)|not\s+needed|no\s+(?:reason|impact|change)|skip(?:\s+this)?)$",
+    re.I,
 )
 
 PROVIDER_ALLOW_BASENAMES = frozenset({"readme.md", "contributing.md", "changelog.md"})
@@ -1145,37 +1159,127 @@ def _is_promotion_pr(base_ref: str, head_ref: str) -> bool:
     return False
 
 
-def _is_valid_none_reason(raw_reason: str) -> bool:
+def _strip_fenced_code_blocks(text: str) -> str:
+    """Remove Markdown fenced code blocks (backticks or tildes) before PR body matching."""
+    out: list[str] = []
+    fence_char: str | None = None
+    fence_len = 0
+    for line in text.splitlines():
+        if fence_char is None:
+            m = re.match(r"^[ \t]{0,3}(`{3,}|~{3,})", line)
+            if m:
+                fence_char = m.group(1)[0]
+                fence_len = len(m.group(1))
+                continue
+            out.append(line)
+        else:
+            if re.match(rf"^[ \t]{{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$", line):
+                fence_char = None
+                fence_len = 0
+    return "\n".join(out)
+
+
+def _extract_real_words(text: str) -> list[str]:
+    """Return alphabetic words (>=2 letters) excluding single-character repeats like 'xxxxx'."""
+    words: list[str] = []
+    for match in re.finditer(r"[A-Za-z]{2,}", text):
+        word = match.group(0).lower()
+        if len(set(word)) >= 2:
+            words.append(word)
+    return words
+
+
+def _clean_reason_text(raw_reason: str) -> str:
     cleaned = raw_reason.strip()
     cleaned = cleaned.strip("()[]`\"' ")
     cleaned = re.sub(r"^[\s:\-\u2013\u2014]+", "", cleaned).strip()
+    return cleaned.strip("()[]`\"' ").strip()
+
+
+def _is_valid_none_reason(raw_reason: str) -> bool:
+    cleaned = _clean_reason_text(raw_reason)
+    if len(cleaned) < 10:
+        return False
+    lowered = cleaned.lower()
+    if lowered in SURFACE_RIPPLE_PLACEHOLDER_REASONS:
+        return False
+    if SURFACE_RIPPLE_JUNK_WORD_RE.search(cleaned):
+        return False
+    if SURFACE_RIPPLE_DISMISSAL_RE.fullmatch(lowered):
+        return False
+    if re.fullmatch(r"<[^>]+>|\.+|\?+|-+", cleaned):
+        return False
+    real_words = _extract_real_words(cleaned)
+    if len(set(real_words)) < 2:
+        return False
+    if sum(len(w) for w in real_words) < 8:
+        return False
+    return True
+
+
+def _is_valid_na_reason(raw_reason: str) -> bool:
+    cleaned = _clean_reason_text(raw_reason)
     if len(cleaned) < 5:
         return False
     lowered = cleaned.lower()
     if lowered in SURFACE_RIPPLE_PLACEHOLDER_REASONS:
         return False
+    if SURFACE_RIPPLE_JUNK_WORD_RE.search(cleaned):
+        return False
+    if SURFACE_RIPPLE_DISMISSAL_RE.fullmatch(lowered):
+        return False
     if re.fullmatch(r"<[^>]+>|\.+|\?+|-+", cleaned):
+        return False
+    real_words = _extract_real_words(cleaned)
+    if not real_words:
+        return False
+    if not any(len(w) >= 3 for w in real_words) and len(set(real_words)) < 2:
         return False
     return True
 
 
 def _strip_md_formatting(text: str) -> str:
-    return text.replace("**", "").replace("__", "").strip().strip("`* ").strip()
+    return text.replace("**", "").replace("__", "").replace("`", "").strip().strip("* ").strip()
 
 
 def _is_valid_surface_status(primary_status: str, extra_notes: str = "") -> bool:
     primary = _strip_md_formatting(primary_status)
+    notes = _strip_md_formatting(extra_notes)
     if not primary:
         return False
     if SURFACE_RIPPLE_PLACEHOLDER_RE.search(primary):
         return False
-    if re.match(r"^updated(?:\b|$)", primary, re.I):
+
+    m_upd = re.match(r"^updated(?=$|\s*[:(\-\u2013\u2014]|\s+(?:in|via|with|see)\b)(.*)$", primary, re.I)
+    if m_upd:
+        tail = m_upd.group(1).strip()
+        if not tail:
+            return True
+        if tail.startswith("?"):
+            return False
+        inner = re.sub(r"^[:\-\u2013\u2014\s]+", "", tail).strip()
+        if inner.startswith("(") and inner.endswith(")"):
+            inner = inner[1:-1].strip()
+        if not inner or inner.lower() in SURFACE_RIPPLE_PLACEHOLDER_REASONS or re.fullmatch(r"[?.\-]+", inner):
+            return False
         return True
-    if re.match(r"^(?:n/a|not\s+applicable)(?:\b|$)", primary, re.I):
-        return True
-    if re.match(r"^tracked(?:\b|$)", primary, re.I):
-        combined = f"{primary} {extra_notes}".strip()
+
+    m_na = re.match(r"^(?:n/a|not\s+applicable)(?=$|\s*[:(\-\u2013\u2014]|\s+)(.*)$", primary, re.I)
+    if m_na:
+        tail = m_na.group(1).strip()
+        if tail.startswith("?"):
+            return False
+        reason_candidate = tail if tail else notes
+        return _is_valid_na_reason(reason_candidate)
+
+    m_trk = re.match(r"^tracked(?=$|\s*[:(\-\u2013\u2014#\[]|\s+)(.*)$", primary, re.I)
+    if m_trk:
+        tail = m_trk.group(1).strip()
+        if tail.startswith("?"):
+            return False
+        combined = f"{tail} {notes}".strip()
         return bool(SURFACE_RIPPLE_ISSUE_RE.search(combined))
+
     return False
 
 
@@ -1222,7 +1326,7 @@ def _extract_surface_ripple_section(cleaned_body: str) -> str | None:
     if not m:
         return None
     rest = cleaned_body[m.end() :]
-    next_heading = re.search(r"^#{1,4}\s+", rest, re.M)
+    next_heading = re.search(r"^#{1,6}\s+", rest, re.M)
     return (rest[: next_heading.start()] if next_heading else rest).strip()
 
 
@@ -1242,29 +1346,29 @@ def _check_surface_ripple(diffs: Sequence[FileDiff], config: GuardConfig) -> lis
     if len(ui_files) > 5:
         listed += f" (+{len(ui_files) - 5} more)"
 
-    cleaned = HTML_COMMENT_RE.sub("", (config.pr_body or "").replace("\r\n", "\n"))
-
-    # Check inline `Surface Ripple: none - <reason>` first.
-    inline_none = SURFACE_RIPPLE_NONE_INLINE_RE.search(cleaned)
-    if inline_none:
-        if _is_valid_none_reason(inline_none.group(1) or ""):
-            return []
-        return [
-            Finding(
-                rule="surface-ripple",
-                path=first.path,
-                line=line_no,
-                message=(
-                    f"User-facing UI code changed ({listed}) and 'Surface Ripple: none' has no valid "
-                    "reason. Explain why no user-facing behaviour changed (at least 5 characters, for "
-                    "example 'Surface Ripple: none - internal refactor of layout helper'), or add a full "
-                    "'## Surface Ripple' checklist covering all 8 surfaces."
-                ),
-            )
-        ]
+    normalized = (config.pr_body or "").replace("\r\n", "\n")
+    cleaned = HTML_COMMENT_RE.sub("", _strip_fenced_code_blocks(normalized))
 
     section = _extract_surface_ripple_section(cleaned)
     if section is None:
+        inline_none = SURFACE_RIPPLE_NONE_INLINE_RE.search(cleaned)
+        if inline_none:
+            if _is_valid_none_reason(inline_none.group(1) or ""):
+                return []
+            return [
+                Finding(
+                    rule="surface-ripple",
+                    path=first.path,
+                    line=line_no,
+                    message=(
+                        f"User-facing UI code changed ({listed}) and 'Surface Ripple: none' has no valid "
+                        "reason. Explain why no user-facing behaviour changed (at least 10 characters and "
+                        "2 real words, for example 'Surface Ripple: none - internal refactor of layout "
+                        "helper'), or add a full '## Surface Ripple' checklist covering all 8 surfaces."
+                    ),
+                )
+            ]
+
         all_names = ", ".join(name for name, _ in SURFACE_RIPPLE_SURFACES)
         return [
             Finding(
@@ -1274,17 +1378,20 @@ def _check_surface_ripple(diffs: Sequence[FileDiff], config: GuardConfig) -> lis
                 message=(
                     f"User-facing UI code changed ({listed}) without a '## Surface Ripple' section in the "
                     f"PR body. Add a '## Surface Ripple' checklist covering all 8 downstream surfaces "
-                    f"({all_names}), each marked 'updated', 'n/a', or 'tracked #<issue>', or declare "
-                    "'Surface Ripple: none - <reason>' for internal refactors."
+                    f"({all_names}), each marked 'updated', 'n/a (<reason>)', or 'tracked (#<issue>)', "
+                    "or declare 'Surface Ripple: none - <reason>' for internal refactors."
                 ),
             )
         ]
 
     non_empty_lines = [ln for ln in section.splitlines() if ln.strip()]
-    if non_empty_lines:
-        body_none = SURFACE_RIPPLE_NONE_BODY_RE.match(non_empty_lines[0])
-        if body_none:
-            if _is_valid_none_reason(body_none.group(1) or ""):
+    if len(non_empty_lines) == 1:
+        sole_none = (
+            SURFACE_RIPPLE_NONE_INLINE_RE.match(non_empty_lines[0])
+            or SURFACE_RIPPLE_NONE_BODY_RE.match(non_empty_lines[0])
+        )
+        if sole_none:
+            if _is_valid_none_reason(sole_none.group(1) or ""):
                 return []
             return [
                 Finding(
@@ -1293,13 +1400,14 @@ def _check_surface_ripple(diffs: Sequence[FileDiff], config: GuardConfig) -> lis
                     line=line_no,
                     message=(
                         f"User-facing UI code changed ({listed}) and 'Surface Ripple: none' has no valid "
-                        "reason. Explain why no user-facing behaviour changed (at least 5 characters), "
-                        "or fill out all 8 downstream surfaces."
+                        "reason. Explain why no user-facing behaviour changed (at least 10 characters and "
+                        "2 real words), or fill out all 8 downstream surfaces."
                     ),
                 )
             ]
 
     surface_valid: dict[str, bool] = {}
+    surface_counts: dict[str, int] = {}
     for line in non_empty_lines:
         parsed = _parse_surface_row(line)
         if parsed is None:
@@ -1308,14 +1416,19 @@ def _check_surface_ripple(diffs: Sequence[FileDiff], config: GuardConfig) -> lis
         matched = [name for name, pat in SURFACE_RIPPLE_SURFACES if pat.search(label)]
         if len(matched) == 1:
             name = matched[0]
-            surface_valid[name] = _is_valid_surface_status(primary_status, extra_notes)
+            surface_counts[name] = surface_counts.get(name, 0) + 1
+            if name not in surface_valid:
+                surface_valid[name] = _is_valid_surface_status(primary_status, extra_notes)
+            elif not _is_valid_surface_status(primary_status, extra_notes):
+                surface_valid[name] = False
         elif len(matched) > 1:
             for name in matched:
-                surface_valid.setdefault(name, False)
+                surface_valid[name] = False
 
     missing = [name for name, _ in SURFACE_RIPPLE_SURFACES if name not in surface_valid]
     invalid = [name for name, _ in SURFACE_RIPPLE_SURFACES if surface_valid.get(name) is False]
-    if not missing and not invalid:
+    duplicates = [name for name, _ in SURFACE_RIPPLE_SURFACES if surface_counts.get(name, 0) > 1]
+    if not missing and not invalid and not duplicates:
         return []
 
     parts: list[str] = []
@@ -1323,6 +1436,8 @@ def _check_surface_ripple(diffs: Sequence[FileDiff], config: GuardConfig) -> lis
         parts.append(f"missing: {', '.join(missing)}")
     if invalid:
         parts.append(f"unfilled or invalid status: {', '.join(invalid)}")
+    if duplicates:
+        parts.append(f"duplicate entries: {', '.join(duplicates)}")
     return [
         Finding(
             rule="surface-ripple",
@@ -1330,8 +1445,8 @@ def _check_surface_ripple(diffs: Sequence[FileDiff], config: GuardConfig) -> lis
             line=line_no,
             message=(
                 f"User-facing UI code changed ({listed}) with an incomplete '## Surface Ripple' section "
-                f"({'; '.join(parts)}). Mark every one of the 8 downstream surfaces as 'updated', 'n/a', "
-                "or 'tracked #<issue>'."
+                f"({'; '.join(parts)}). List each of the 8 downstream surfaces once and mark it "
+                "'updated', 'n/a (<reason>)', or 'tracked (#<issue>)'."
             ),
         )
     ]
